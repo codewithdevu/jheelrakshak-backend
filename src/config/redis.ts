@@ -1,0 +1,64 @@
+import { Redis } from "ioredis";
+import { env } from "./env.js";
+
+function createRedisConnection(role: "queue" | "worker"): Redis {
+  const client = new Redis(env.REDIS_URL, {
+    maxRetriesPerRequest: role === "worker" ? null : 3,
+    enableReadyCheck: false,
+    retryStrategy(times) {
+      if (env.NODE_ENV === "development" && times > 5) {
+        console.error(`[Redis:${role}] stopped retrying after ${times - 1} attempts`);
+        return null;
+      }
+      const delay = Math.min(times * 200, 5000);
+      return delay;
+    },
+  });
+
+  client.on("error", (err) => {
+    console.error(`[Redis:${role}] connection error:`, err.message);
+  });
+
+  client.on("connect", () => {
+    console.log(`[Redis:${role}] connected`);
+  });
+
+  return client;
+}
+
+let queueConnection: Redis | null = null;
+let workerConnection: Redis | null = null;
+
+export function getQueueRedisConnection(): Redis {
+  if (!queueConnection) {
+    queueConnection = createRedisConnection("queue");
+  }
+  return queueConnection;
+}
+
+export function getWorkerRedisConnection(): Redis {
+  if (!workerConnection) {
+    workerConnection = createRedisConnection("worker");
+  }
+  return workerConnection;
+}
+
+async function closeSingleRedisClient(client: Redis | null): Promise<void> {
+  if (!client) return;
+  try {
+    await client.quit();
+  } catch {
+    client.disconnect();
+  }
+}
+
+export async function closeRedisConnections(): Promise<void> {
+  const queue = queueConnection;
+  const worker = workerConnection;
+  queueConnection = null;
+  workerConnection = null;
+  await Promise.all([
+    closeSingleRedisClient(queue),
+    closeSingleRedisClient(worker),
+  ]);
+}

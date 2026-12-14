@@ -1,0 +1,28 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Environment & secret files (keep templates tracked)
+.env
+.env.*
+!.env.example
+!.env.test.example
+*.pem
+*.key
+.test_*_cred
+
+# Logs & temporary artifacts
+*.log
+npm-debug.log*
+logs/
+tmp/
+*.tmp
+*.bak
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
