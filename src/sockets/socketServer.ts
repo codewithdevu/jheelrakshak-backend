@@ -79,10 +79,12 @@ export function dispatchComplaintEventToRooms(
       rooms.push(`citizen:${payload.citizenId}`);
     }
     rooms.push("admin");
-  } else if (
-    event === "complaint.manual_review_required" ||
-    event === "complaint.processing_failed"
-  ) {
+  } else if (event === "complaint.manual_review_required") {
+    rooms.push("admin");
+    if (payload.citizenId) {
+      rooms.push(`citizen:${payload.citizenId}`);
+    }
+  } else if (event === "complaint.processing_failed") {
     rooms.push("admin");
   } else if (event === "complaint.status_updated") {
     if (payload.citizenId) {

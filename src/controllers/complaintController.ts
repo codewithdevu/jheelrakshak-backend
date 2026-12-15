@@ -9,8 +9,123 @@ import { AppError } from "../middleware/errorHandler.js";
 import { isValidImageBuffer } from "../middleware/upload.js";
 import { Complaint } from "../models/Complaint.js";
 import { Notification } from "../models/Notification.js";
+import { User } from "../models/User.js";
+import { Ward } from "../models/Ward.js";
 import { enqueueComplaintProcessing } from "../queues/complaintQueue.js";
 import { complaintEventBus } from "../services/eventEmitter.js";
+
+function toPlainComplaint(doc: unknown): Record<string, unknown> {
+  if (
+    doc &&
+    typeof (doc as { toObject?: () => Record<string, unknown> }).toObject ===
+      "function"
+  ) {
+    return (doc as { toObject: () => Record<string, unknown> }).toObject();
+  }
+  return { ...(doc as Record<string, unknown>) };
+}
+
+export async function formatComplaintsForResponse(
+  docs: unknown[]
+): Promise<Record<string, unknown>[]> {
+  const plains = docs.map(toPlainComplaint);
+  const wardIdSet = new Set<string>();
+  const officerIdSet = new Set<string>();
+  for (const p of plains) {
+    const rawWardId = p.wardId;
+    if (rawWardId && mongoose.isValidObjectId(String(rawWardId))) {
+      wardIdSet.add(String(rawWardId));
+    }
+    const rawOfficerId = p.assignedOfficer;
+    if (rawOfficerId && mongoose.isValidObjectId(String(rawOfficerId))) {
+      officerIdSet.add(String(rawOfficerId));
+    }
+  }
+
+  const wardMetaById = new Map<
+    string,
+    { name: string; code: string; isDemo: boolean }
+  >();
+  const officerMetaById = new Map<string, { name: string; email: string }>();
+  if (mongoose.connection.readyState === 1) {
+    if (wardIdSet.size > 0) {
+      try {
+        const wards = await Ward.find({ _id: { $in: Array.from(wardIdSet) } })
+          .select("_id name code isDemo")
+          .lean();
+        if (Array.isArray(wards)) {
+          for (const w of wards) {
+            wardMetaById.set(w._id.toString(), {
+              name: w.name,
+              code: w.code,
+              isDemo: w.isDemo === true,
+            });
+          }
+        }
+      } catch {
+        // Optional metadata enrichment in unit tests without mocked Ward queries
+      }
+    }
+
+    if (officerIdSet.size > 0) {
+      try {
+        const officers = await User.find({
+          _id: { $in: Array.from(officerIdSet) },
+        })
+          .select("_id name email")
+          .lean();
+        if (Array.isArray(officers)) {
+          for (const o of officers) {
+            officerMetaById.set(o._id.toString(), {
+              name: o.name,
+              email: o.email,
+            });
+          }
+        }
+      } catch {
+        // Optional metadata enrichment in unit tests without mocked User queries
+      }
+    }
+  }
+
+  return plains.map((p) => {
+    const wardIdStr = p.wardId ? String(p.wardId) : null;
+    const wardMeta = wardIdStr ? wardMetaById.get(wardIdStr) : undefined;
+    const officerIdStr = p.assignedOfficer ? String(p.assignedOfficer) : null;
+    const officerMeta = officerIdStr
+      ? officerMetaById.get(officerIdStr)
+      : undefined;
+    const isDemoWardFallback = Boolean(p.isDemoWardFallback);
+    const isDemoZone = Boolean(
+      p.isDemoZone || isDemoWardFallback || wardMeta?.isDemo
+    );
+
+    return {
+      ...p,
+      isDemoWardFallback,
+      isDemoZone,
+      ...(wardMeta
+        ? {
+            wardName: wardMeta.name,
+            wardCode: wardMeta.code,
+          }
+        : {}),
+      ...(officerMeta
+        ? {
+            assignedOfficerName: officerMeta.name,
+            assignedOfficerEmail: officerMeta.email,
+          }
+        : {}),
+    };
+  });
+}
+
+export async function formatComplaintForResponse(
+  doc: unknown
+): Promise<Record<string, unknown>> {
+  const [formatted] = await formatComplaintsForResponse([doc]);
+  return formatted;
+}
 
 export const COMPLAINT_CATEGORIES = [
   "Garbage Dumping",
@@ -121,6 +236,7 @@ export async function createComplaint(
     complaintEventBus.emitComplaintEvent("complaint.received", {
       complaintId: complaint.complaintId,
       mongoId: complaint._id.toString(),
+      citizenId: complaint.citizenId.toString(),
       timestamp: new Date().toISOString(),
     });
 
@@ -140,10 +256,12 @@ export async function createComplaint(
         );
       });
 
+    const formattedComplaint = await formatComplaintForResponse(complaint);
+
     res.status(201).json({
       success: true,
       message: "Complaint submitted successfully",
-      data: { complaint },
+      data: { complaint: formattedComplaint },
     });
   } catch (error) {
     next(error);
@@ -185,11 +303,13 @@ export async function getMyComplaints(
       if (item._id === "resolved") summary.resolved = item.count;
     }
 
+    const formattedComplaints = await formatComplaintsForResponse(complaints);
+
     res.status(200).json({
       success: true,
       data: {
         summary,
-        complaints,
+        complaints: formattedComplaints,
       },
     });
   } catch (error) {
@@ -247,9 +367,11 @@ export async function getComplaintById(
       );
     }
 
+    const formattedComplaint = await formatComplaintForResponse(complaint);
+
     res.status(200).json({
       success: true,
-      data: { complaint },
+      data: { complaint: formattedComplaint },
     });
   } catch (error) {
     next(error);
@@ -263,15 +385,21 @@ export async function getManualReviewComplaints(
 ): Promise<void> {
   try {
     const complaints = await Complaint.find({
-      assignmentStatus: "manual_review",
+      status: { $ne: "resolved" },
+      $or: [
+        { assignmentStatus: "manual_review" },
+        { requiresManualAssignment: true },
+      ],
     })
       .sort({ createdAt: -1 })
       .limit(100)
       .lean();
 
+    const formattedComplaints = await formatComplaintsForResponse(complaints);
+
     res.status(200).json({
       success: true,
-      data: { complaints },
+      data: { complaints: formattedComplaints },
     });
   } catch (error) {
     next(error);
@@ -345,9 +473,11 @@ export async function getAssignedComplaints(
       if (item._id === "resolved") summary.resolved = item.count;
     }
 
+    const formattedComplaints = await formatComplaintsForResponse(complaints);
+
     res.status(200).json({
       success: true,
-      data: { summary, complaints },
+      data: { summary, complaints: formattedComplaints },
     });
   } catch (error) {
     next(error);
@@ -412,7 +542,7 @@ export async function updateComplaintStatus(
           isRead: false,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: "after" }
     );
 
     complaintEventBus.emitComplaintEvent("complaint.status_updated", {
@@ -424,10 +554,12 @@ export async function updateComplaintStatus(
       timestamp: new Date().toISOString(),
     });
 
+    const formattedComplaint = await formatComplaintForResponse(complaint);
+
     res.status(200).json({
       success: true,
       message: "Complaint status updated to in_progress",
-      data: { complaint },
+      data: { complaint: formattedComplaint },
     });
   } catch (error) {
     next(error);
@@ -528,7 +660,7 @@ export async function resolveComplaint(
             },
           },
         },
-        { new: true }
+        { returnDocument: "after" }
       );
     } catch (dbError) {
       await deleteImage(uploaded.publicId);
@@ -553,7 +685,7 @@ export async function resolveComplaint(
           isRead: false,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: "after" }
     );
 
     complaintEventBus.emitComplaintEvent("complaint.status_updated", {
@@ -565,10 +697,12 @@ export async function resolveComplaint(
       timestamp: now.toISOString(),
     });
 
+    const formattedComplaint = await formatComplaintForResponse(updatedComplaint);
+
     res.status(200).json({
       success: true,
       message: "Complaint resolved successfully",
-      data: { complaint: updatedComplaint },
+      data: { complaint: formattedComplaint },
     });
   } catch (error) {
     next(error);

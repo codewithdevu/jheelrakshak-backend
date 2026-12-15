@@ -2,13 +2,17 @@ import { NextFunction, Request, Response } from "express";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { env } from "../config/env.js";
+import { AuthenticatedRequest } from "../middleware/auth.js";
 import { AppError } from "../middleware/errorHandler.js";
 import { Complaint } from "../models/Complaint.js";
+import { Notification } from "../models/Notification.js";
 import { User } from "../models/User.js";
 import { Ward } from "../models/Ward.js";
 import { withDistributedLock } from "../services/distributedLock.js";
+import { complaintEventBus } from "../services/eventEmitter.js";
 import { isValidWardGeometry } from "../services/wardLookupService.js";
 import { disconnectUserSockets } from "../sockets/socketServer.js";
+import { formatComplaintForResponse } from "./complaintController.js";
 
 export async function withAssignmentLock<T>(
   fn: () => Promise<T>,
@@ -77,6 +81,7 @@ export async function getAdminAnalytics(
       statusCounts,
       priorityCounts,
       manualReviewCount,
+      demoFallbackCount,
       resolutionTimeAgg,
       wardStats,
       dailyTrend,
@@ -91,6 +96,7 @@ export async function getAdminAnalytics(
         { $group: { _id: "$priority", count: { $sum: 1 } } },
       ]),
       Complaint.countDocuments({ assignmentStatus: "manual_review" }),
+      Complaint.countDocuments({ isDemoWardFallback: true }),
       Complaint.aggregate<{ avgMs: number }>([
         {
           $match: {
@@ -107,6 +113,9 @@ export async function getAdminAnalytics(
       ]),
       Complaint.aggregate<{
         _id: mongoose.Types.ObjectId | null;
+        wardName: string;
+        wardCode: string | null;
+        isDemo: boolean;
         total: number;
         resolved: number;
         pending: number;
@@ -135,6 +144,12 @@ export async function getAdminAnalytics(
           $project: {
             wardName: {
               $ifNull: [{ $arrayElemAt: ["$ward.name", 0] }, "Unassigned"],
+            },
+            wardCode: {
+              $ifNull: [{ $arrayElemAt: ["$ward.code", 0] }, null],
+            },
+            isDemo: {
+              $ifNull: [{ $arrayElemAt: ["$ward.isDemo", 0] }, false],
             },
             total: 1,
             resolved: 1,
@@ -227,6 +242,7 @@ export async function getAdminAnalytics(
       inProgress: 0,
       resolved: 0,
       manualReview: manualReviewCount,
+      demoFallback: demoFallbackCount,
       highPriority: 0,
       resolutionRate: 0,
       avgResolutionHours: 0,
@@ -328,9 +344,20 @@ export async function createWard(
 
     const ward = await withAssignmentLock(() =>
       runWithOptionalTransaction(async (session) => {
+        if (parsed.assignedOfficer && parsed.isActive === false) {
+          throw new AppError("Cannot assign officer to an inactive ward", 400);
+        }
+
+        let assignedOfficerSummary: {
+          _id: mongoose.Types.ObjectId;
+          name: string;
+          email: string;
+          isActive: boolean;
+        } | null = null;
+
         if (parsed.assignedOfficer) {
           const officer = await applySession(
-            User.findById(parsed.assignedOfficer).select("role isActive"),
+            User.findById(parsed.assignedOfficer).select("name email role isActive"),
             session
           );
           if (!officer || officer.role !== "officer") {
@@ -338,6 +365,14 @@ export async function createWard(
           }
           if (officer.isActive === false) {
             throw new AppError("Assigned officer account is deactivated", 400);
+          }
+          if (officer.name) {
+            assignedOfficerSummary = {
+              _id: officer._id,
+              name: officer.name,
+              email: officer.email,
+              isActive: officer.isActive,
+            };
           }
         }
 
@@ -364,7 +399,11 @@ export async function createWard(
           );
         }
 
-        return created;
+        const plainWard = created.toObject ? created.toObject() : { ...created };
+        if (assignedOfficerSummary) {
+          return { ...plainWard, assignedOfficer: assignedOfficerSummary };
+        }
+        return plainWard;
       })
     );
 
@@ -402,11 +441,29 @@ export async function updateWard(
           throw new AppError("Ward not found", 404);
         }
 
+        const effectiveIsActive =
+          parsed.isActive !== undefined
+            ? parsed.isActive
+            : existingWard.isActive !== false;
+
+        let assignedOfficerSummary: {
+          _id: mongoose.Types.ObjectId;
+          name: string;
+          email: string;
+          isActive: boolean;
+        } | null | undefined = undefined;
+
         if (parsed.assignedOfficer !== undefined) {
           const nextOfficerId = parsed.assignedOfficer || null;
+          if (nextOfficerId && !effectiveIsActive) {
+            throw new AppError(
+              "Cannot assign officer to an inactive ward",
+              400
+            );
+          }
           if (nextOfficerId) {
             const officer = await applySession(
-              User.findById(nextOfficerId).select("role isActive"),
+              User.findById(nextOfficerId).select("name email role isActive"),
               session
             );
             if (!officer || officer.role !== "officer") {
@@ -415,6 +472,16 @@ export async function updateWard(
             if (officer.isActive === false) {
               throw new AppError("Assigned officer account is deactivated", 400);
             }
+            if (officer.name) {
+              assignedOfficerSummary = {
+                _id: officer._id,
+                name: officer.name,
+                email: officer.email,
+                isActive: officer.isActive,
+              };
+            }
+          } else {
+            assignedOfficerSummary = null;
           }
 
           const prevOfficerId = existingWard.assignedOfficer?.toString() ?? null;
@@ -466,12 +533,41 @@ export async function updateWard(
         const updatedWard = await Ward.findByIdAndUpdate(
           existingWard._id,
           { $set: parsed },
-          { new: true, ...sessionOpts(session) }
+          { returnDocument: "after", ...sessionOpts(session) }
         );
         if (!updatedWard) {
           throw new AppError("Ward not found", 404);
         }
-        return updatedWard;
+
+        const plainWard =
+          typeof (updatedWard as { toObject?: () => Record<string, unknown> })
+            .toObject === "function"
+            ? (updatedWard as { toObject: () => Record<string, unknown> }).toObject()
+            : { ...(updatedWard as unknown as Record<string, unknown>) };
+
+        if (assignedOfficerSummary !== undefined) {
+          return { ...plainWard, assignedOfficer: assignedOfficerSummary };
+        }
+
+        if (
+          plainWard.assignedOfficer &&
+          mongoose.connection.readyState === 1
+        ) {
+          try {
+            const currentOff = await User.findById(
+              String(plainWard.assignedOfficer)
+            )
+              .select("_id name email isActive")
+              .lean();
+            if (currentOff) {
+              return { ...plainWard, assignedOfficer: currentOff };
+            }
+          } catch {
+            // Optional population when DB is active
+          }
+        }
+
+        return plainWard;
       })
     );
 
@@ -531,9 +627,14 @@ export async function createOfficer(
         }
 
         let targetWardId: string | null = parsed.assignedWard || null;
+        let targetWardSummary: {
+          _id: mongoose.Types.ObjectId;
+          name: string;
+          code: string;
+        } | null = null;
         if (targetWardId) {
           const targetWard = await applySession(
-            Ward.findById(targetWardId).select("_id assignedOfficer isActive"),
+            Ward.findById(targetWardId).select("_id name code assignedOfficer isActive"),
             session
           );
           if (!targetWard) {
@@ -543,6 +644,13 @@ export async function createOfficer(
             throw new AppError("Cannot assign officer to an inactive ward", 400);
           }
           targetWardId = targetWard._id.toString();
+          if (targetWard.name) {
+            targetWardSummary = {
+              _id: targetWard._id,
+              name: targetWard.name,
+              code: targetWard.code ?? "",
+            };
+          }
 
           if (targetWard.assignedOfficer) {
             await User.updateOne(
@@ -586,7 +694,7 @@ export async function createOfficer(
           );
         }
 
-        return createdOfficer;
+        return { createdOfficer, targetWardSummary };
       })
     );
 
@@ -594,13 +702,16 @@ export async function createOfficer(
       success: true,
       data: {
         officer: {
-          id: officer._id.toString(),
-          name: officer.name,
-          email: officer.email,
-          role: officer.role,
-          assignedWard: officer.assignedWard ?? null,
-          isActive: officer.isActive,
-          createdAt: officer.createdAt,
+          _id: officer.createdOfficer._id.toString(),
+          id: officer.createdOfficer._id.toString(),
+          name: officer.createdOfficer.name,
+          email: officer.createdOfficer.email,
+          role: officer.createdOfficer.role,
+          assignedWard:
+            officer.targetWardSummary ??
+            (officer.createdOfficer.assignedWard ?? null),
+          isActive: officer.createdOfficer.isActive,
+          createdAt: officer.createdOfficer.createdAt,
         },
       },
     });
@@ -636,9 +747,26 @@ export async function updateOfficer(
           throw new AppError("Officer not found", 404);
         }
 
+        const effectiveIsActive =
+          parsed.isActive !== undefined
+            ? parsed.isActive
+            : existingOfficer.isActive !== false;
+
+        let targetWardSummary:
+          | { _id: mongoose.Types.ObjectId; name: string; code: string }
+          | null
+          | undefined = undefined;
+
         if (parsed.assignedWard !== undefined) {
           const nextWardId = parsed.assignedWard || null;
           const prevWardId = existingOfficer.assignedWard?.toString() ?? null;
+
+          if (nextWardId && !effectiveIsActive) {
+            throw new AppError(
+              "Cannot assign a ward to an inactive officer",
+              400
+            );
+          }
 
           if (prevWardId && prevWardId !== nextWardId) {
             await Ward.updateOne(
@@ -665,7 +793,7 @@ export async function updateOfficer(
 
           if (nextWardId) {
             const targetWard = await applySession(
-              Ward.findById(nextWardId).select("_id assignedOfficer isActive"),
+              Ward.findById(nextWardId).select("_id name code assignedOfficer isActive"),
               session
             );
             if (!targetWard) {
@@ -673,6 +801,13 @@ export async function updateOfficer(
             }
             if (targetWard.isActive === false) {
               throw new AppError("Cannot assign officer to an inactive ward", 400);
+            }
+            if (targetWard.name) {
+              targetWardSummary = {
+                _id: targetWard._id,
+                name: targetWard.name,
+                code: targetWard.code ?? "",
+              };
             }
 
             if (
@@ -703,6 +838,8 @@ export async function updateOfficer(
               },
               sessionOpts(session)
             );
+          } else {
+            targetWardSummary = null;
           }
         }
 
@@ -718,14 +855,38 @@ export async function updateOfficer(
           User.findOneAndUpdate(
             { _id: existingOfficer._id, role: "officer" },
             updatePayload,
-            { new: true, ...sessionOpts(session) }
+            { returnDocument: "after", ...sessionOpts(session) }
           ).select("-password"),
           session
         );
         if (!updatedOfficer) {
           throw new AppError("Officer not found", 404);
         }
-        return updatedOfficer.toObject ? updatedOfficer.toObject() : updatedOfficer;
+        const plainOfficer = updatedOfficer.toObject
+          ? updatedOfficer.toObject()
+          : { ...updatedOfficer };
+
+        if (targetWardSummary !== undefined) {
+          return { ...plainOfficer, assignedWard: targetWardSummary };
+        }
+        if (
+          plainOfficer.assignedWard &&
+          mongoose.connection.readyState === 1
+        ) {
+          try {
+            const currentWard = await Ward.findById(
+              String(plainOfficer.assignedWard)
+            )
+              .select("_id name code")
+              .lean();
+            if (currentWard) {
+              return { ...plainOfficer, assignedWard: currentWard };
+            }
+          } catch {
+            // Optional population when DB is active
+          }
+        }
+        return plainOfficer;
       })
     );
 
@@ -736,6 +897,243 @@ export async function updateOfficer(
     res.status(200).json({
       success: true,
       data: { officer },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+const manualAssignComplaintSchema = z.object({
+  wardId: z.string().refine((val) => mongoose.isValidObjectId(val), {
+    message: "Invalid ward identifier",
+  }),
+  officerId: z.string().refine((val) => mongoose.isValidObjectId(val), {
+    message: "Invalid officer identifier",
+  }),
+  note: z.string().trim().max(500).optional(),
+});
+
+export async function manualAssignComplaint(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.user) {
+      throw new AppError("Authentication required", 401);
+    }
+    if (req.user.role !== "admin") {
+      throw new AppError("Forbidden: insufficient permissions", 403);
+    }
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw new AppError("Invalid resource identifier", 400);
+    }
+
+    const parsed = manualAssignComplaintSchema.parse(req.body);
+    const adminObjectId = new mongoose.Types.ObjectId(req.user.id);
+
+    const assignmentResult = await withAssignmentLock(() =>
+      runWithOptionalTransaction(async (session) => {
+        const ward = await applySession(
+          Ward.findById(parsed.wardId).select(
+            "_id name code assignedOfficer isActive isDemo"
+          ),
+          session
+        );
+        if (!ward) {
+          throw new AppError("Ward not found", 404);
+        }
+        if (ward.isActive === false) {
+          throw new AppError(
+            "Cannot assign complaint to an inactive ward",
+            400
+          );
+        }
+
+        const officer = await applySession(
+          User.findById(parsed.officerId).select(
+            "_id name email role assignedWard isActive"
+          ),
+          session
+        );
+        if (!officer) {
+          throw new AppError("Officer not found", 404);
+        }
+        if (officer.role !== "officer") {
+          throw new AppError("Selected user must have officer role", 400);
+        }
+        if (officer.isActive === false) {
+          throw new AppError(
+            "Cannot assign complaint to an inactive officer",
+            400
+          );
+        }
+
+        const officerWardId = officer.assignedWard?.toString() ?? null;
+        if (!officerWardId || officerWardId !== ward._id.toString()) {
+          throw new AppError(
+            "Selected officer is not assigned to the selected ward",
+            400
+          );
+        }
+        if (
+          ward.assignedOfficer &&
+          ward.assignedOfficer.toString() !== officer._id.toString()
+        ) {
+          throw new AppError(
+            "Selected ward is assigned to a different officer",
+            400
+          );
+        }
+
+        const existingComplaint = await applySession(
+          Complaint.findById(req.params.id),
+          session
+        );
+        if (!existingComplaint) {
+          throw new AppError("Complaint not found", 404);
+        }
+        if (existingComplaint.status === "resolved") {
+          throw new AppError(
+            "Cannot manually assign an already resolved complaint",
+            409
+          );
+        }
+        if (
+          existingComplaint.assignmentStatus === "assigned" &&
+          !existingComplaint.requiresManualAssignment
+        ) {
+          throw new AppError(
+            "Complaint is already assigned and not awaiting manual review",
+            409
+          );
+        }
+        if (
+          existingComplaint.assignmentStatus !== "manual_review" &&
+          !existingComplaint.requiresManualAssignment
+        ) {
+          throw new AppError(
+            "Complaint is not currently awaiting manual review",
+            409
+          );
+        }
+
+        const now = new Date();
+        const assignmentNote =
+          parsed.note?.trim() ||
+          `Manually assigned to ${ward.name} (${ward.code}) — Officer ${officer.name}`;
+
+        const updatedComplaint = await Complaint.findOneAndUpdate(
+          {
+            _id: existingComplaint._id,
+            status: { $ne: "resolved" },
+            $or: [
+              { assignmentStatus: "manual_review" },
+              { requiresManualAssignment: true },
+            ],
+          },
+          {
+            $set: {
+              wardId: ward._id,
+              assignedOfficer: officer._id,
+              assignmentStatus: "assigned",
+              assignedAt: now,
+              requiresManualAssignment: false,
+              processingStatus: "completed",
+              isDemoWardFallback: false,
+              isDemoZone: Boolean(ward.isDemo),
+            },
+            $push: {
+              processingHistory: {
+                step: "manual_assignment",
+                status: "success",
+                message: `Manually assigned by admin ${req.user!.id} to ${ward.name} (${ward.code}) / officer ${officer.name}`,
+                timestamp: now,
+              },
+              statusHistory: {
+                previousStatus: existingComplaint.status,
+                status: existingComplaint.status,
+                updatedBy: adminObjectId,
+                updatedByRole: "admin",
+                note: assignmentNote,
+                timestamp: now,
+              },
+            },
+          },
+          { returnDocument: "after", ...sessionOpts(session) }
+        );
+
+        if (!updatedComplaint) {
+          throw new AppError(
+            "Complaint is already assigned or no longer awaits manual review",
+            409
+          );
+        }
+
+        await Notification.findOneAndUpdate(
+          {
+            recipientId: officer._id,
+            complaintId: updatedComplaint._id,
+            type: "complaint_assigned",
+          },
+          {
+            $set: {
+              title: `New ${String(updatedComplaint.priority || "medium").toUpperCase()} Priority Assignment`,
+              message: `Complaint ${updatedComplaint.complaintId} (${updatedComplaint.category}) has been manually assigned to you in ${ward.name}.`,
+              isRead: false,
+            },
+          },
+          { upsert: true, returnDocument: "after", ...sessionOpts(session) }
+        );
+
+        if (updatedComplaint.citizenId) {
+          await Notification.findOneAndUpdate(
+            {
+              recipientId: updatedComplaint.citizenId,
+              complaintId: updatedComplaint._id,
+              type: "complaint_assigned",
+            },
+            {
+              $set: {
+                title: "Complaint Assigned to Officer",
+                message: `Your complaint ${updatedComplaint.complaintId} has been assigned to Officer ${officer.name} (${ward.name}).`,
+                isRead: false,
+              },
+            },
+            { upsert: true, returnDocument: "after", ...sessionOpts(session) }
+          );
+        }
+
+        return { updatedComplaint, ward, officer, now };
+      })
+    );
+
+    complaintEventBus.emitComplaintEvent("complaint.assigned", {
+      complaintId: assignmentResult.updatedComplaint.complaintId,
+      mongoId: assignmentResult.updatedComplaint._id.toString(),
+      citizenId:
+        assignmentResult.updatedComplaint.citizenId?.toString?.() ?? null,
+      wardId: assignmentResult.ward._id.toString(),
+      assignedOfficer: assignmentResult.officer._id.toString(),
+      status: assignmentResult.updatedComplaint.status,
+      timestamp: assignmentResult.now.toISOString(),
+    });
+
+    const formattedComplaint = await formatComplaintForResponse(
+      assignmentResult.updatedComplaint
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Complaint manually assigned successfully",
+      data: {
+        complaint: {
+          ...formattedComplaint,
+          wardName: assignmentResult.ward.name,
+          wardCode: assignmentResult.ward.code,
+          assignedOfficerName: assignmentResult.officer.name,
+        },
+      },
     });
   } catch (error) {
     next(error);

@@ -456,3 +456,80 @@ test("7. Concurrent 11000 duplicate key conflict preserves existing Admin cleanl
   assert.equal(result.adminAction, "preserved_existing");
   assert.equal(wards.get("UDAIPUR-01")?.isDemo, false);
 });
+
+test("8. Legitimate JheelRakshak admin name and email domain are accepted while placeholders remain rejected", async () => {
+  const accepted = validateSeedAdminCredentials({
+    SEED_ADMIN_NAME: "JheelRakshak Admin",
+    SEED_ADMIN_EMAIL: "admin@jheelrakshak.org",
+    SEED_ADMIN_PASSWORD: "X9!vK2#mQ8@rT4$zL",
+  });
+  assert.equal(accepted.name, "JheelRakshak Admin");
+  assert.equal(accepted.email, "admin@jheelrakshak.org");
+
+  for (const badName of ["", "   ", "Default Admin", "Placeholder Admin", "your_name"]) {
+    assert.throws(
+      () =>
+        validateSeedAdminCredentials({
+          SEED_ADMIN_NAME: badName,
+          SEED_ADMIN_EMAIL: "admin@jheelrakshak.org",
+          SEED_ADMIN_PASSWORD: "X9!vK2#mQ8@rT4$zL",
+        }),
+      /SEED_ADMIN_NAME/
+    );
+  }
+
+  for (const badEmail of [
+    "",
+    "admin@example.com",
+    "admin@your-municipal-domain.org",
+    "placeholder@jheelrakshak.org",
+    "changeme@jheelrakshak.org",
+  ]) {
+    assert.throws(
+      () =>
+        validateSeedAdminCredentials({
+          SEED_ADMIN_NAME: "JheelRakshak Admin",
+          SEED_ADMIN_EMAIL: badEmail,
+          SEED_ADMIN_PASSWORD: "X9!vK2#mQ8@rT4$zL",
+        }),
+      /SEED_ADMIN_EMAIL/
+    );
+  }
+
+  for (const weakPass of ["JheelRakshak@2026!", "replace_with_Strong1!"]) {
+    assert.throws(
+      () =>
+        validateSeedAdminCredentials({
+          SEED_ADMIN_NAME: "JheelRakshak Admin",
+          SEED_ADMIN_EMAIL: "admin@jheelrakshak.org",
+          SEED_ADMIN_PASSWORD: weakPass,
+        }),
+      /SEED_ADMIN_PASSWORD/
+    );
+  }
+
+  const wardsFile = writeTempWardsFile([
+    { name: "Pichola Official", code: "udaipur-01", boundary: VALID_TEST_POLYGON },
+  ]);
+  const envVars = {
+    ...createValidEnv(wardsFile),
+    SEED_ADMIN_NAME: "JheelRakshak Admin",
+    SEED_ADMIN_EMAIL: "admin@jheelrakshak.org",
+  };
+  const { users, userModel, wardModel } = createMockStores();
+
+  const seeded = await runProductionSeed({
+    envVars,
+    argv: [PRODUCTION_SEED_CONFIRM_FLAG],
+    connectDatabase: async () => {},
+    disconnectDatabase: async () => {},
+    getConnectedDbName: () => "jheelrakshak_prod",
+    userModel,
+    wardModel,
+    logger: () => {},
+  });
+
+  assert.equal(seeded.adminAction, "created");
+  assert.equal(users.get("admin@jheelrakshak.org")?.name, "JheelRakshak Admin");
+  assert.equal(users.get("admin@jheelrakshak.org")?.role, "admin");
+});

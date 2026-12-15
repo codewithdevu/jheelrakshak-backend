@@ -22,7 +22,7 @@ const FORBIDDEN_DB_NAMES = new Set([
   "config",
 ]);
 
-const PLACEHOLDER_TOKENS = [
+const IDENTITY_PLACEHOLDER_TOKENS = [
   "password",
   "changeme",
   "replace_with",
@@ -31,9 +31,20 @@ const PLACEHOLDER_TOKENS = [
   "123456",
   "qwerty",
   "letmein",
-  "jheelrakshak",
   "placeholder",
   "default",
+];
+
+const PASSWORD_WEAK_TOKENS = [
+  ...IDENTITY_PLACEHOLDER_TOKENS,
+  "jheelrakshak",
+];
+
+const PLACEHOLDER_EMAIL_DOMAINS = [
+  "@example.com",
+  "@example.org",
+  "@example.net",
+  "@your-municipal-domain.org",
 ];
 
 export interface SeedAdminInput {
@@ -101,9 +112,9 @@ export interface ProductionSeedResult {
   totalWardsProcessed: number;
 }
 
-function containsPlaceholderToken(value: string): boolean {
+function containsToken(value: string, tokens: readonly string[]): boolean {
   const lower = value.toLowerCase();
-  return PLACEHOLDER_TOKENS.some((token) => lower.includes(token));
+  return tokens.some((token) => lower.includes(token));
 }
 
 export function validateSeedAdminCredentials(
@@ -113,7 +124,12 @@ export function validateSeedAdminCredentials(
   const email = envVars.SEED_ADMIN_EMAIL?.trim().toLowerCase() ?? "";
   const password = envVars.SEED_ADMIN_PASSWORD ?? "";
 
-  if (!name || name.length < 2 || name.length > 100 || containsPlaceholderToken(name)) {
+  if (
+    !name ||
+    name.length < 2 ||
+    name.length > 100 ||
+    containsToken(name, IDENTITY_PLACEHOLDER_TOKENS)
+  ) {
     throw new Error(
       "SEED_ADMIN_NAME is missing, invalid, or uses a placeholder value"
     );
@@ -122,10 +138,8 @@ export function validateSeedAdminCredentials(
   const emailSchema = z.string().email();
   if (
     !emailSchema.safeParse(email).success ||
-    email.endsWith("@example.com") ||
-    email.endsWith("@example.org") ||
-    email.endsWith("@example.net") ||
-    containsPlaceholderToken(email)
+    PLACEHOLDER_EMAIL_DOMAINS.some((domain) => email.endsWith(domain)) ||
+    containsToken(email, IDENTITY_PLACEHOLDER_TOKENS)
   ) {
     throw new Error(
       "SEED_ADMIN_EMAIL is missing, invalid, or uses a non-production/placeholder domain"
@@ -138,7 +152,10 @@ export function validateSeedAdminCredentials(
     );
   }
 
-  if (containsPlaceholderToken(password) || /(.)\1{3,}/.test(password)) {
+  if (
+    containsToken(password, PASSWORD_WEAK_TOKENS) ||
+    /(.)\1{3,}/.test(password)
+  ) {
     throw new Error(
       "SEED_ADMIN_PASSWORD is weak or contains a placeholder/repeated pattern"
     );

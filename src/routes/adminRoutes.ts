@@ -5,6 +5,7 @@ import {
   getAdminAnalytics,
   listOfficers,
   listWards,
+  manualAssignComplaint,
   updateOfficer,
   updateWard,
 } from "../controllers/adminController.js";
@@ -21,5 +22,6 @@ router.patch("/wards/:id", updateWard);
 router.get("/officers", listOfficers);
 router.post("/officers", createOfficer);
 router.patch("/officers/:id", updateOfficer);
+router.patch("/complaints/:id/assign", manualAssignComplaint);
 
 export default router;

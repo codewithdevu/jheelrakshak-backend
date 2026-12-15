@@ -60,7 +60,7 @@ export async function markNotificationAsRead(
         recipientId: new mongoose.Types.ObjectId(req.user.id),
       },
       { $set: { isRead: true } },
-      { new: true }
+      { returnDocument: "after" }
     ).lean();
 
     if (!notification) {

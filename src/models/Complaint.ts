@@ -41,6 +41,8 @@ export interface IComplaint extends Document {
   assignedAt?: Date | null;
   manualReviewReason?: string;
   requiresManualAssignment: boolean;
+  isDemoWardFallback: boolean;
+  isDemoZone: boolean;
   priority: ComplaintPriority;
   priorityReason?: string;
   isPotentialDuplicate: boolean;
@@ -133,6 +135,14 @@ const complaintSchema = new Schema<IComplaint>(
       trim: true,
     },
     requiresManualAssignment: {
+      type: Boolean,
+      default: false,
+    },
+    isDemoWardFallback: {
+      type: Boolean,
+      default: false,
+    },
+    isDemoZone: {
       type: Boolean,
       default: false,
     },

@@ -13,6 +13,15 @@ export interface WardCandidate {
   assignedOfficer?: string | null;
   isActive?: boolean;
   isDemo?: boolean;
+  isFallback?: boolean;
+}
+
+export interface WardRoutingResult {
+  ward: WardCandidate | null;
+  isDemoFallback: boolean;
+  isDemoZone: boolean;
+  hasConfiguredWards: boolean;
+  hasActiveWards: boolean;
 }
 
 export function isValidCoordinates(latitude: number, longitude: number): boolean {
@@ -105,28 +114,81 @@ export function findWardInList(
   return null;
 }
 
-export async function lookupWardByCoordinates(
+/**
+ * Resolves coordinates against active DB wards first, falling back to DEMO_WARDS
+ * only when zero ward documents exist in the database. Never represents demo
+ * zones as official municipal wards or infers demo status from names.
+ */
+export async function lookupWardRouting(
   latitude: number,
   longitude: number
-): Promise<WardCandidate | null> {
+): Promise<WardRoutingResult> {
   if (!isValidCoordinates(latitude, longitude)) {
     throw new Error(`Invalid coordinates: lat=${latitude}, lng=${longitude}`);
   }
 
-  const dbWards = await Ward.find({ isActive: true }).lean();
+  const dbWards = await Ward.find({}).lean();
   if (dbWards.length > 0) {
-    const candidates: WardCandidate[] = dbWards.map((w) => ({
+    const activeWards = dbWards.filter((w) => w.isActive !== false);
+    if (activeWards.length === 0) {
+      return {
+        ward: null,
+        isDemoFallback: false,
+        isDemoZone: false,
+        hasConfiguredWards: true,
+        hasActiveWards: false,
+      };
+    }
+
+    const candidates: WardCandidate[] = activeWards.map((w) => ({
       _id: w._id.toString(),
       name: w.name,
       code: w.code,
       boundary: w.boundary,
       assignedOfficer: w.assignedOfficer ? w.assignedOfficer.toString() : null,
       isActive: w.isActive,
-      isDemo: w.isDemo,
+      isDemo: w.isDemo === true,
+      isFallback: false,
     }));
-    return findWardInList(latitude, longitude, candidates);
+    const matched = findWardInList(latitude, longitude, candidates);
+    return {
+      ward: matched,
+      isDemoFallback: false,
+      isDemoZone: matched?.isDemo === true,
+      hasConfiguredWards: true,
+      hasActiveWards: true,
+    };
   }
 
-  // Fallback to illustrative demo wards if Ward collection is not yet seeded
-  return findWardInList(latitude, longitude, DEMO_WARDS);
+  // Fallback to illustrative demo polygons only when Ward collection is completely unseeded
+  const demoMatch = findWardInList(latitude, longitude, DEMO_WARDS);
+  if (!demoMatch) {
+    return {
+      ward: null,
+      isDemoFallback: false,
+      isDemoZone: false,
+      hasConfiguredWards: false,
+      hasActiveWards: false,
+    };
+  }
+
+  return {
+    ward: {
+      ...demoMatch,
+      isDemo: true,
+      isFallback: true,
+    },
+    isDemoFallback: true,
+    isDemoZone: true,
+    hasConfiguredWards: false,
+    hasActiveWards: false,
+  };
+}
+
+export async function lookupWardByCoordinates(
+  latitude: number,
+  longitude: number
+): Promise<WardCandidate | null> {
+  const result = await lookupWardRouting(latitude, longitude);
+  return result.ward;
 }

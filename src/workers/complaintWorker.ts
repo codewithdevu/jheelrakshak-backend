@@ -16,7 +16,7 @@ import {
 import { detectPotentialDuplicate } from "../services/duplicateService.js";
 import { complaintEventBus } from "../services/eventEmitter.js";
 import { calculateComplaintPriority } from "../services/priorityService.js";
-import { lookupWardByCoordinates } from "../services/wardLookupService.js";
+import { lookupWardRouting } from "../services/wardLookupService.js";
 
 const STALE_PROCESSING_MS = 5 * 60 * 1000;
 
@@ -43,7 +43,7 @@ export async function processComplaintJob(
         processingStartedAt: new Date(),
       },
     },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!complaint) {
@@ -58,14 +58,28 @@ export async function processComplaintJob(
 
   const [longitude, latitude] = complaint.location.coordinates;
 
-  // Step 4: Identify ward using Turf.js
-  const ward = await lookupWardByCoordinates(latitude, longitude);
+  // Step 4: Identify configured ward or illustrative demo zone using Turf.js
+  const routing = await lookupWardRouting(latitude, longitude);
+  const ward = routing.ward;
+  complaint.isDemoWardFallback = routing.isDemoFallback;
+  complaint.isDemoZone = routing.isDemoZone;
+
+  let wardLookupMessage = "No matching ward polygon found";
+  if (routing.isDemoFallback && ward) {
+    wardLookupMessage = `Matched illustrative demonstration zone fallback: ${ward.name} (${ward.code}); not an official municipal ward`;
+  } else if (ward && routing.isDemoZone) {
+    wardLookupMessage = `Matched demonstration zone ${ward.name} (${ward.code})`;
+  } else if (ward) {
+    wardLookupMessage = `Matched ward ${ward.name} (${ward.code})`;
+  } else if (routing.hasConfiguredWards && !routing.hasActiveWards) {
+    wardLookupMessage =
+      "All configured database wards are currently inactive; skipped demo fallback";
+  }
+
   complaint.processingHistory.push({
     step: "ward_lookup",
     status: "success",
-    message: ward
-      ? `Matched ward ${ward.name} (${ward.code})`
-      : "No matching ward polygon found",
+    message: wardLookupMessage,
     timestamp: new Date(),
   });
 
@@ -99,14 +113,19 @@ export async function processComplaintJob(
     timestamp: new Date(),
   });
 
-  // Step 7: Find and validate assigned officer
+  // Step 7: Find and validate assigned officer (never assign from in-memory DEMO_WARDS fallback)
   let validOfficerId: mongoose.Types.ObjectId | null = null;
   let manualReason: string | undefined;
 
-  if (!ward) {
+  if (!ward && routing.hasConfiguredWards && !routing.hasActiveWards) {
+    manualReason =
+      "All configured database wards are currently inactive; awaiting administrative review";
+  } else if (!ward) {
     manualReason = "Coordinates fall outside all configured ward polygons";
+  } else if (routing.isDemoFallback) {
+    manualReason = `Matched illustrative demonstration zone fallback (${ward.name}); no official municipal ward or assigned officer configured`;
   } else if (!ward.assignedOfficer) {
-    manualReason = `Ward ${ward.name} has no assigned officer`;
+    manualReason = `${routing.isDemoZone ? "Demonstration zone" : "Ward"} ${ward.name} has no assigned officer`;
   } else {
     const officer = await User.findById(ward.assignedOfficer).select(
       "_id role assignedWard isActive"
@@ -121,8 +140,8 @@ export async function processComplaintJob(
     ) {
       manualReason =
         officer?.isActive === false
-          ? `Assigned officer for ward ${ward.name} is deactivated`
-          : `Assigned user for ward ${ward.name} is missing, not an officer, or assigned to another ward`;
+          ? `Assigned officer for ${routing.isDemoZone ? "demonstration zone" : "ward"} ${ward.name} is deactivated`
+          : `Assigned user for ${routing.isDemoZone ? "demonstration zone" : "ward"} ${ward.name} is missing, not an officer, or assigned to another ward`;
     } else {
       validOfficerId = officer._id as mongoose.Types.ObjectId;
     }
@@ -159,7 +178,7 @@ export async function processComplaintJob(
           isRead: false,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: "after" }
     );
 
     complaintEventBus.emitComplaintEvent("complaint.assigned", {
@@ -203,13 +222,14 @@ export async function processComplaintJob(
           isRead: false,
         },
       },
-      { upsert: true, new: true }
+      { upsert: true, returnDocument: "after" }
     );
   }
 
   complaintEventBus.emitComplaintEvent("complaint.manual_review_required", {
     complaintId: complaint.complaintId,
     mongoId: complaint._id.toString(),
+    citizenId: complaint.citizenId?.toString?.() ?? null,
     wardId: ward?._id ?? null,
     reason: manualReason,
     timestamp: new Date().toISOString(),
@@ -369,7 +389,7 @@ export async function recoverUnprocessedComplaints(
           },
         },
       },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!claimed) continue;
 

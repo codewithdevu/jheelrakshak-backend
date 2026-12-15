@@ -12,7 +12,7 @@
     "seed:prod": "node dist/scripts/seedProduction.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts"
+    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts src/tests/phase10_demo_transparency.test.ts src/tests/task1c_admin_operations.test.ts"
   },
   "keywords": [],
   "author": "",
