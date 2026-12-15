@@ -1,8 +1,11 @@
 import { Redis } from "ioredis";
 import { env } from "./env.js";
 
+export const REDIS_CONNECT_TIMEOUT_MS = 5_000;
+
 function createRedisConnection(role: "queue" | "worker"): Redis {
   const client = new Redis(env.REDIS_URL, {
+    connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
     maxRetriesPerRequest: role === "worker" ? null : 3,
     enableReadyCheck: false,
     retryStrategy(times) {

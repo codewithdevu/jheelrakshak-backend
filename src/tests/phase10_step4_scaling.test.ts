@@ -4,7 +4,16 @@ import { createServer } from "node:http";
 import express from "express";
 import { Redis } from "ioredis";
 import { env } from "../config/env.js";
-import { createSharedRateLimiter } from "../config/rateLimiter.js";
+import {
+  createSharedRateLimiter,
+  RATE_LIMIT_RUNTIME_TIMEOUT_MS,
+  RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS,
+} from "../config/rateLimiter.js";
+import {
+  closeRedisConnections,
+  getQueueRedisConnection,
+  REDIS_CONNECT_TIMEOUT_MS,
+} from "../config/redis.js";
 import { errorHandler } from "../middleware/errorHandler.js";
 import {
   acquireDistributedLock,
@@ -56,6 +65,7 @@ test.after(async () => {
       await c.quit().catch(() => c.disconnect());
     }
   }
+  await closeRedisConnections().catch(() => {});
 });
 
 test("1. Shared Redis rate limiter shares exact counters across two backend instances", async () => {
@@ -516,5 +526,75 @@ test("9. Expired lock owner cannot renew a newer owner's lock, and Redis failure
     }
   } finally {
     await clientA.del(lockKey).catch(() => {});
+  }
+});
+
+test("10. Initial SCRIPT LOAD succeeds within default 5000ms while runtime commands enforce 2000ms timeout and fail closed (503)", async () => {
+  assert.equal(RATE_LIMIT_RUNTIME_TIMEOUT_MS, 2_000);
+  assert.equal(RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS, 5_000);
+  assert.equal(REDIS_CONNECT_TIMEOUT_MS, 5_000);
+  assert.equal(getQueueRedisConnection().options.connectTimeout, 5_000);
+
+  let initScriptCalls = 0;
+  let stallRuntime = false;
+
+  const slowInitClient = {
+    call: async (cmd: string, subcmd?: string) => {
+      if (cmd === "SCRIPT" && subcmd === "LOAD") {
+        initScriptCalls++;
+        if (initScriptCalls <= 2) {
+          // Simulate slow initial cold-start handshake/upload (>2000ms, <5000ms)
+          await new Promise((r) => setTimeout(r, 2_150));
+          return `sha-script-${initScriptCalls}`;
+        }
+        // Any later runtime SCRIPT LOAD must still obey runtime 2000ms cap
+        return await new Promise(() => {});
+      }
+      if (cmd === "EVALSHA") {
+        if (stallRuntime) {
+          return await new Promise(() => {});
+        }
+        return [1, 60_000];
+      }
+      return "OK";
+    },
+  } as unknown as Redis;
+
+  const limiter = createSharedRateLimiter({
+    scope: "startup-window-test",
+    prefix: `rl:jheelrakshak_test:startup:${Date.now()}:`,
+    windowMs: 60_000,
+    max: 5,
+    failureMode: "fail-closed",
+    getRedisClient: () => slowInitClient,
+  });
+
+  // Wait for both initial slow SCRIPT LOADs (>2000ms) to settle inside the 5000ms init window
+  await new Promise((r) => setTimeout(r, 2_300));
+  assert.equal(initScriptCalls, 2);
+
+  const testApp = express();
+  testApp.use(limiter);
+  testApp.get("/api/complaints", (_req, res) => res.status(200).json({ ok: true }));
+  testApp.use(errorHandler);
+
+  const srv = createServer(testApp);
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    // Healthy runtime EVALSHA succeeds (200) using cached SHA from initial 5000ms load
+    const okRes = await fetch(`${baseUrl}/api/complaints`);
+    assert.equal(okRes.status, 200);
+
+    // Stalled runtime EVALSHA times out at ~2000ms (never 5000ms) and fails closed with 503
+    stallRuntime = true;
+    const t0 = Date.now();
+    const failRes = await fetch(`${baseUrl}/api/complaints`);
+    const elapsedMs = Date.now() - t0;
+    assert.equal(failRes.status, 503);
+    assert.ok(elapsedMs >= 1_900 && elapsedMs < 3_000, `Unexpected timeout elapsed=${elapsedMs}ms`);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
   }
 });

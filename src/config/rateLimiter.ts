@@ -12,6 +12,9 @@ import { getQueueRedisConnection } from "./redis.js";
 
 export type RateLimitFailureMode = "fail-closed" | "fail-open";
 
+export const RATE_LIMIT_RUNTIME_TIMEOUT_MS = 2_000;
+export const RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS = 5_000;
+
 export interface SharedRateLimiterConfig {
   scope: string;
   windowMs: number;
@@ -23,12 +26,21 @@ export interface SharedRateLimiterConfig {
   prefix?: string;
   failureMode?: RateLimitFailureMode;
   commandTimeoutMs?: number;
+  scriptLoadTimeoutMs?: number;
 }
 
 export interface SharedRateLimitMiddleware extends RequestHandler {
   resetKey: RateLimitRequestHandler["resetKey"];
   getKey: RateLimitRequestHandler["getKey"];
   failureMode: RateLimitFailureMode;
+}
+
+export function isScriptLoadCommand(args: string[]): boolean {
+  return (
+    args.length >= 2 &&
+    args[0]?.toUpperCase() === "SCRIPT" &&
+    args[1]?.toUpperCase() === "LOAD"
+  );
 }
 
 async function callRedisWithTimeout(
@@ -59,8 +71,8 @@ async function callRedisWithTimeout(
 
 /**
  * Builds an express-rate-limit middleware backed by Redis (rate-limit-redis).
- * Security-sensitive limiters default to fail-closed (HTTP 503) when Redis is unavailable
- * rather than falling back to process-local memory.
+ * Initial SCRIPT LOAD uploads get a bounded 5000ms startup handshake budget, while all
+ * runtime commands remain strictly bounded at 2000ms with fail-closed HTTP 503 behavior.
  */
 export function createSharedRateLimiter(
   config: SharedRateLimiterConfig
@@ -75,14 +87,26 @@ export function createSharedRateLimiter(
     getRedisClient = getQueueRedisConnection,
     prefix = `rl:${env.BULLMQ_QUEUE_PREFIX}:${scope}:`,
     failureMode = "fail-closed",
-    commandTimeoutMs = 2_000,
+    commandTimeoutMs = RATE_LIMIT_RUNTIME_TIMEOUT_MS,
+    scriptLoadTimeoutMs = RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS,
   } = config;
+
+  // Allow the bounded 5000ms window ONLY for the two initial RedisStore SCRIPT LOAD calls.
+  let initialScriptLoadsUsed = 0;
 
   const store = new RedisStore({
     prefix,
     sendCommand: async (...args: string[]): Promise<RedisReply> => {
       const client = getRedisClient();
-      return callRedisWithTimeout(client, args, commandTimeoutMs);
+      const useInitialScriptTimeout =
+        isScriptLoadCommand(args) && initialScriptLoadsUsed < 2;
+      if (useInitialScriptTimeout) {
+        initialScriptLoadsUsed++;
+      }
+      const timeoutMs = useInitialScriptTimeout
+        ? scriptLoadTimeoutMs
+        : commandTimeoutMs;
+      return callRedisWithTimeout(client, args, timeoutMs);
     },
   });
 
