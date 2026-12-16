@@ -8,7 +8,10 @@ import { Redis } from "ioredis";
 import { RedisStore, type RedisReply } from "rate-limit-redis";
 import { AppError } from "../middleware/errorHandler.js";
 import { env } from "./env.js";
-import { getQueueRedisConnection } from "./redis.js";
+import {
+  formatSanitizedRedisError,
+  getQueueRedisConnection,
+} from "./redis.js";
 
 export type RateLimitFailureMode = "fail-closed" | "fail-open";
 
@@ -117,13 +120,16 @@ export function createSharedRateLimiter(
       try {
         return await callRedisWithTimeout(client, args, timeoutMs);
       } catch (err) {
-        if (isScriptLoad) {
+        const isNoScriptErr =
+          err instanceof Error && /^NOSCRIPT(?:\s|$)/i.test(err.message);
+        if (isScriptLoad || isNoScriptErr) {
           pendingNoScriptReload = Math.min(2, pendingNoScriptReload + 1);
-        } else if (
-          err instanceof Error &&
-          /^NOSCRIPT(?:\s|$)/i.test(err.message)
-        ) {
-          pendingNoScriptReload = Math.min(2, pendingNoScriptReload + 1);
+        }
+        if (!isNoScriptErr) {
+          console.error(
+            `[RateLimiter:${scope}] redis error:`,
+            formatSanitizedRedisError(err)
+          );
         }
         throw err;
       }

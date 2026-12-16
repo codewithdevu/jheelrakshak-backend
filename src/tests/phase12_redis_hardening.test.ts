@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
 import express from "express";
 import type { Redis } from "ioredis";
@@ -14,11 +15,14 @@ import {
   READINESS_REDIS_TIMEOUT_MS,
 } from "../config/readiness.js";
 import {
+  attachRedisLifecycleListeners,
   closeRedisConnections,
+  formatSanitizedRedisError,
   getQueueRedisConnection,
   getWorkerRedisConnection,
   REDIS_CONNECT_TIMEOUT_MS,
   REDIS_KEEP_ALIVE_MS,
+  sanitizeRedisLogText,
 } from "../config/redis.js";
 import { validateRedisConnectionUrl } from "../config/validation.js";
 import { errorHandler } from "../middleware/errorHandler.js";
@@ -261,6 +265,136 @@ test("4. Rate limiter grants 5000ms budget to post-reconnect NOSCRIPT SCRIPT LOA
     assert.equal(failRes.status, 503);
     assert.ok(elapsedMs >= 1_900 && elapsedMs < 3_000, `Unexpected elapsed=${elapsedMs}ms`);
   } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("5. Redis error formatter redacts URLs, passwords, and tokens and unpacks AggregateError causes", () => {
+  const raw =
+    "connect failed to rediss://default:SuperSecret99@private-upstash.upstash.io:6379 AUTH MySecretPass token=SecretTok123 password=Pwd456 Bearer JwtToken789";
+  const cleaned = sanitizeRedisLogText(raw);
+  assert.equal(cleaned.includes("SuperSecret99"), false);
+  assert.equal(cleaned.includes("private-upstash.upstash.io"), false);
+  assert.equal(cleaned.includes("MySecretPass"), false);
+  assert.equal(cleaned.includes("SecretTok123"), false);
+  assert.equal(cleaned.includes("Pwd456"), false);
+  assert.equal(cleaned.includes("JwtToken789"), false);
+  assert.ok(cleaned.includes("[REDACTED_URL]"));
+  assert.ok(cleaned.includes("AUTH [REDACTED]"));
+
+  const nested1 = Object.assign(
+    new Error("connect ECONNREFUSED rediss://u:Pass1@secret.host:6379"),
+    { code: "ECONNREFUSED" }
+  );
+  const nested2 = Object.assign(new Error("connect ETIMEDOUT"), {
+    code: "ETIMEDOUT",
+  });
+  const agg = new AggregateError([nested1, nested2], "");
+  const formatted = formatSanitizedRedisError(agg);
+  assert.equal(formatted.name, "AggregateError");
+  assert.ok(formatted.message.includes("ECONNREFUSED"));
+  assert.ok(formatted.message.includes("ETIMEDOUT"));
+  assert.equal(formatted.message.includes("Pass1"), false);
+  assert.equal(formatted.message.includes("secret.host"), false);
+});
+
+test("6. attachRedisLifecycleListeners logs ready/error/close/end/reconnecting once per client without duplicate listeners", async () => {
+  const fakeClient = new EventEmitter();
+  attachRedisLifecycleListeners(
+    fakeClient as unknown as Pick<Redis, "on">,
+    "[SocketIO:RedisSub]",
+    { errorLabel: "error" }
+  );
+  // Second attachment must be a no-op
+  attachRedisLifecycleListeners(
+    fakeClient as unknown as Pick<Redis, "on">,
+    "[SocketIO:RedisSub]",
+    { errorLabel: "error" }
+  );
+
+  assert.equal(fakeClient.listenerCount("error"), 1);
+  assert.equal(fakeClient.listenerCount("connect"), 1);
+  assert.equal(fakeClient.listenerCount("ready"), 1);
+  assert.equal(fakeClient.listenerCount("reconnecting"), 1);
+  assert.equal(fakeClient.listenerCount("close"), 1);
+  assert.equal(fakeClient.listenerCount("end"), 1);
+
+  const origLog = console.log;
+  const origError = console.error;
+  const logs: string[] = [];
+  const errors: unknown[][] = [];
+  console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
+  console.error = (...args: unknown[]) => errors.push(args);
+
+  try {
+    fakeClient.emit("connect");
+    fakeClient.emit("ready");
+    fakeClient.emit("close");
+    fakeClient.emit("reconnecting", 200);
+    fakeClient.emit("end");
+    fakeClient.emit(
+      "error",
+      Object.assign(
+        new Error("AUTH failed for rediss://default:LeakedPass@cluster.upstash.io:6379"),
+        { code: "WRONGPASS" }
+      )
+    );
+
+    assert.ok(logs.includes("[SocketIO:RedisSub] connected"));
+    assert.ok(logs.includes("[SocketIO:RedisSub] ready"));
+    assert.ok(logs.includes("[SocketIO:RedisSub] close"));
+    assert.ok(logs.includes("[SocketIO:RedisSub] reconnecting (delay=200ms)"));
+    assert.ok(logs.includes("[SocketIO:RedisSub] end"));
+
+    assert.equal(errors.length, 1);
+    const serialized = JSON.stringify(errors[0]);
+    assert.ok(serialized.includes("WRONGPASS"));
+    assert.equal(serialized.includes("LeakedPass"), false);
+    assert.equal(serialized.includes("cluster.upstash.io"), false);
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+  }
+
+  // Rate limiter logs sanitized Redis failure and still returns 503 fail-closed
+  const failingClient = {
+    call: async (cmd: string) => {
+      if (cmd === "SCRIPT") return "sha-ok";
+      throw new Error(
+        "MaxRetriesPerRequestError rediss://default:LimiterSecret@secret.upstash.io:6379"
+      );
+    },
+  } as unknown as Redis;
+
+  const limiter = createSharedRateLimiter({
+    scope: "diag-redaction-test",
+    prefix: `rl:jheelrakshak_test:diag:${Date.now()}:`,
+    windowMs: 60_000,
+    max: 5,
+    failureMode: "fail-closed",
+    getRedisClient: () => failingClient,
+  });
+  await new Promise((r) => setTimeout(r, 25));
+
+  const app = express();
+  app.use(limiter);
+  app.get("/api/ping", (_req, res) => res.status(200).json({ ok: true }));
+  app.use(errorHandler);
+
+  const srv = createServer(app);
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  const rlErrors: string[] = [];
+  console.error = (...args: unknown[]) => rlErrors.push(JSON.stringify(args));
+  try {
+    const port = (srv.address() as { port: number }).port;
+    const res = await fetch(`http://127.0.0.1:${port}/api/ping`);
+    assert.equal(res.status, 503);
+    const combined = rlErrors.join("\n");
+    assert.ok(combined.includes("[RateLimiter:diag-redaction-test] redis error:"));
+    assert.equal(combined.includes("LimiterSecret"), false);
+    assert.equal(combined.includes("secret.upstash.io"), false);
+  } finally {
+    console.error = origError;
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });

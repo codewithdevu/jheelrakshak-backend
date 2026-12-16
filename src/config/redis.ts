@@ -4,6 +4,182 @@ import { env } from "./env.js";
 export const REDIS_CONNECT_TIMEOUT_MS = 5_000;
 export const REDIS_KEEP_ALIVE_MS = 10_000;
 
+export interface SanitizedRedisError {
+  name: string;
+  code?: string;
+  message: string;
+}
+
+const MAX_LOG_MESSAGE_LENGTH = 250;
+const attachedLifecycleClients = new WeakSet<object>();
+
+function collectConfiguredRedisSecrets(): string[] {
+  const secrets = new Set<string>();
+  const rawUrl = env.REDIS_URL;
+  if (!rawUrl) return [];
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.password) {
+      secrets.add(parsed.password);
+      try {
+        secrets.add(decodeURIComponent(parsed.password));
+      } catch {
+        // Ignore malformed percent-encoding
+      }
+    }
+    if (parsed.username && parsed.username !== "default") {
+      secrets.add(parsed.username);
+    }
+    if (parsed.hostname && parsed.hostname !== "localhost") {
+      secrets.add(parsed.hostname);
+    }
+  } catch {
+    // Ignore unparseable URL
+  }
+  secrets.add(rawUrl);
+  return Array.from(secrets).filter((s) => s.length >= 4);
+}
+
+/**
+ * Redacts Redis URLs, embedded credentials, tokens, passwords, and configured
+ * connection secrets from error text before logging.
+ */
+export function sanitizeRedisLogText(rawText: string): string {
+  let text = String(rawText || "");
+  text = text.replace(/(?:rediss?|https?):\/\/[^\s'"`]+/gi, "[REDACTED_URL]");
+  text = text.replace(/:\/\/[^@\s]+@/g, "://[REDACTED]@");
+  text = text.replace(
+    /\b(password|passwd|pwd|token|secret|auth)\s*[:=]\s*([^\s,;'"`]+)/gi,
+    (_m, key: string) => `${key}=[REDACTED]`
+  );
+  text = text.replace(
+    /\bAUTH\s+(?:"[^"]*"|'[^']*'|\S+)(?:\s+(?:"[^"]*"|'[^']*'|\S+))?/gi,
+    "AUTH [REDACTED]"
+  );
+  text = text.replace(/\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi, "Bearer [REDACTED]");
+
+  for (const secret of collectConfiguredRedisSecrets()) {
+    if (text.includes(secret)) {
+      text = text.split(secret).join("[REDACTED]");
+    }
+  }
+
+  const trimmed = text.trim();
+  if (trimmed.length > MAX_LOG_MESSAGE_LENGTH) {
+    return `${trimmed.slice(0, MAX_LOG_MESSAGE_LENGTH)}...`;
+  }
+  return trimmed;
+}
+
+function formatSingleErrorPart(err: unknown): {
+  name: string;
+  code?: string;
+  message: string;
+} {
+  if (!(err instanceof Error)) {
+    return {
+      name: "UnknownError",
+      message: sanitizeRedisLogText(String(err || "Unknown Redis error")),
+    };
+  }
+  const errWithCode = err as Error & { code?: unknown; errno?: unknown };
+  const code =
+    typeof errWithCode.code === "string"
+      ? errWithCode.code
+      : typeof errWithCode.errno === "string"
+        ? errWithCode.errno
+        : undefined;
+  return {
+    name: err.name || "Error",
+    ...(code ? { code } : {}),
+    message: sanitizeRedisLogText(err.message),
+  };
+}
+
+/**
+ * Formats an ioredis / Node socket error (including empty-message AggregateErrors)
+ * into a sanitized name/code/message object safe for production logs.
+ */
+export function formatSanitizedRedisError(err: unknown): SanitizedRedisError {
+  const base = formatSingleErrorPart(err);
+  const nestedErrors =
+    err &&
+    typeof err === "object" &&
+    "errors" in err &&
+    Array.isArray((err as { errors?: unknown }).errors)
+      ? (err as { errors: unknown[] }).errors
+      : [];
+
+  if (nestedErrors.length > 0 && !base.message) {
+    const details = nestedErrors
+      .slice(0, 3)
+      .map((nested) => {
+        const part = formatSingleErrorPart(nested);
+        const prefix = part.code ? `${part.name}(${part.code})` : part.name;
+        return part.message ? `${prefix}: ${part.message}` : prefix;
+      })
+      .join("; ");
+    return {
+      ...base,
+      message: sanitizeRedisLogText(details || "Multiple connection errors"),
+    };
+  }
+
+  return {
+    ...base,
+    message: base.message || base.code || base.name,
+  };
+}
+
+export interface RedisLifecycleLogOptions {
+  logConnect?: boolean;
+  errorLabel?: string;
+}
+
+/**
+ * Attaches sanitized connect, ready, reconnecting, close, end, and error listeners
+ * once per Redis client instance (enforced via WeakSet to prevent duplicate listeners).
+ */
+export function attachRedisLifecycleListeners(
+  client: Pick<Redis, "on">,
+  label: string,
+  options: RedisLifecycleLogOptions = {}
+): void {
+  if (attachedLifecycleClients.has(client)) {
+    return;
+  }
+  attachedLifecycleClients.add(client);
+
+  const { logConnect = true, errorLabel = "connection error" } = options;
+
+  client.on("error", (err) => {
+    const safe = formatSanitizedRedisError(err);
+    console.error(`${label} ${errorLabel}:`, safe);
+  });
+
+  if (logConnect) {
+    client.on("connect", () => {
+      console.log(`${label} connected`);
+    });
+  }
+
+  client.on("ready", () => {
+    console.log(`${label} ready`);
+  });
+
+  client.on("reconnecting", (delayMs: number) => {
+    console.log(`${label} reconnecting (delay=${delayMs}ms)`);
+  });
+
+  client.on("close", () => {
+    console.log(`${label} close`);
+  });
+
+  client.on("end", () => {
+    console.log(`${label} end`);
+  });
+}
+
 function createRedisConnection(role: "queue" | "worker"): Redis {
   const client = new Redis(env.REDIS_URL, {
     connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
@@ -20,21 +196,7 @@ function createRedisConnection(role: "queue" | "worker"): Redis {
     },
   });
 
-  client.on("error", (err) => {
-    console.error(`[Redis:${role}] connection error:`, err.message);
-  });
-
-  client.on("connect", () => {
-    console.log(`[Redis:${role}] connected`);
-  });
-
-  client.on("ready", () => {
-    console.log(`[Redis:${role}] ready`);
-  });
-
-  client.on("reconnecting", (delayMs: number) => {
-    console.log(`[Redis:${role}] reconnecting (delay=${delayMs}ms)`);
-  });
+  attachRedisLifecycleListeners(client, `[Redis:${role}]`);
 
   return client;
 }

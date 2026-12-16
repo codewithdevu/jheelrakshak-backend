@@ -4,6 +4,7 @@ import { Redis } from "ioredis";
 import { Server as SocketIOServer, Socket } from "socket.io";
 import { env } from "../config/env.js";
 import {
+  attachRedisLifecycleListeners,
   getQueueRedisConnection,
   REDIS_CONNECT_TIMEOUT_MS,
   REDIS_KEEP_ALIVE_MS,
@@ -275,16 +276,8 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
     },
   });
 
-  subscriberRedis.on("error", (err) => {
-    console.error("[SocketIO:RedisSub] error:", err.message);
-  });
-
-  subscriberRedis.on("ready", () => {
-    console.log("[SocketIO:RedisSub] ready");
-  });
-
-  subscriberRedis.on("reconnecting", (delayMs: number) => {
-    console.log(`[SocketIO:RedisSub] reconnecting (delay=${delayMs}ms)`);
+  attachRedisLifecycleListeners(subscriberRedis, "[SocketIO:RedisSub]", {
+    errorLabel: "error",
   });
 
   subscriberRedis.subscribe(EVENTS_CHANNEL).catch(() => {});
