@@ -1,3 +1,5 @@
+import type { EventEmitter } from "node:events";
+import { TLSSocket } from "node:tls";
 import { Redis } from "ioredis";
 import { env } from "./env.js";
 
@@ -12,6 +14,7 @@ export interface SanitizedRedisError {
 
 const MAX_LOG_MESSAGE_LENGTH = 250;
 const attachedLifecycleClients = new WeakSet<object>();
+const attachedSocketStreams = new WeakSet<object>();
 
 function collectConfiguredRedisSecrets(): string[] {
   const secrets = new Set<string>();
@@ -136,9 +139,128 @@ export interface RedisLifecycleLogOptions {
   errorLabel?: string;
 }
 
+interface ObservableSocketLike extends EventEmitter {
+  encrypted?: unknown;
+  authorized?: unknown;
+  authorizationError?: unknown;
+  alpnProtocol?: string | false | null;
+  getProtocol?: () => string | null;
+  bytesRead?: unknown;
+  bytesWritten?: unknown;
+  destroyed?: unknown;
+}
+
+function getSafeNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
 /**
- * Attaches sanitized connect, ready, reconnecting, close, end, and error listeners
- * once per Redis client instance (enforced via WeakSet to prevent duplicate listeners).
+ * Attaches sanitized TCP/TLS socket lifecycle listeners once per socket instance
+ * (enforced via WeakSet). Logs only non-sensitive metadata (no URLs, hosts,
+ * ports, credentials, or command arguments).
+ */
+export function attachRedisSocketListeners(
+  stream: unknown,
+  label: string,
+  getClientStatus: () => string = () => "unknown"
+): void {
+  if (
+    !stream ||
+    typeof stream !== "object" ||
+    typeof (stream as Partial<EventEmitter>).on !== "function" ||
+    typeof (stream as Partial<EventEmitter>).once !== "function"
+  ) {
+    return;
+  }
+
+  if (attachedSocketStreams.has(stream)) {
+    return;
+  }
+  attachedSocketStreams.add(stream);
+
+  const sock = stream as ObservableSocketLike;
+  const isTls = sock instanceof TLSSocket || Boolean(sock.encrypted);
+  let tcpConnected = false;
+  let tlsSecured = false;
+  let socketEnded = false;
+
+  console.log(
+    `${label} socket created (isTls=${isTls}, clientStatus=${getClientStatus()})`
+  );
+
+  sock.once("connect", () => {
+    tcpConnected = true;
+    console.log(
+      `${label} socket connect (isTls=${isTls}, clientStatus=${getClientStatus()})`
+    );
+  });
+
+  sock.once("secureConnect", () => {
+    tlsSecured = true;
+    const authorizationError = sock.authorizationError
+      ? sanitizeRedisLogText(String(sock.authorizationError))
+      : null;
+    const tlsProtocol =
+      typeof sock.getProtocol === "function" ? sock.getProtocol() : null;
+    const alpnProtocol =
+      typeof sock.alpnProtocol === "string" || sock.alpnProtocol === false
+        ? String(sock.alpnProtocol)
+        : null;
+
+    console.log(`${label} socket secureConnect`, {
+      authorized: Boolean(sock.authorized),
+      authorizationError,
+      tlsProtocol,
+      alpnProtocol,
+      clientStatus: getClientStatus(),
+    });
+  });
+
+  sock.once("end", () => {
+    socketEnded = true;
+    console.log(`${label} socket end`, {
+      bytesRead: getSafeNumber(sock.bytesRead),
+      bytesWritten: getSafeNumber(sock.bytesWritten),
+      clientStatus: getClientStatus(),
+    });
+  });
+
+  sock.once("timeout", () => {
+    console.error(`${label} socket timeout`, {
+      bytesRead: getSafeNumber(sock.bytesRead),
+      bytesWritten: getSafeNumber(sock.bytesWritten),
+      clientStatus: getClientStatus(),
+    });
+  });
+
+  sock.on("error", (err: unknown) => {
+    console.error(`${label} socket error:`, formatSanitizedRedisError(err));
+  });
+
+  sock.once("close", (hadError: boolean) => {
+    const authErr =
+      isTls && sock.authorizationError
+        ? sanitizeRedisLogText(String(sock.authorizationError))
+        : null;
+
+    console.log(`${label} socket close`, {
+      hadError: Boolean(hadError),
+      tcpConnected,
+      ...(isTls ? { tlsSecured, tlsAuthorized: Boolean(sock.authorized) } : {}),
+      ...(authErr ? { authorizationError: authErr } : {}),
+      socketEnded,
+      bytesRead: getSafeNumber(sock.bytesRead),
+      bytesWritten: getSafeNumber(sock.bytesWritten),
+      destroyed: Boolean(sock.destroyed),
+      clientStatus: getClientStatus(),
+    });
+  });
+}
+
+/**
+ * Attaches sanitized connect, ready, reconnecting, close, end, error, and
+ * underlying TCP/TLS socket listeners once per Redis client instance
+ * (enforced via WeakSet to prevent duplicate listeners).
  */
 export function attachRedisLifecycleListeners(
   client: Pick<Redis, "on">,
@@ -151,6 +273,30 @@ export function attachRedisLifecycleListeners(
   attachedLifecycleClients.add(client);
 
   const { logConnect = true, errorLabel = "connection error" } = options;
+  const getClientStatus = (): string => {
+    const status = (client as { status?: unknown }).status;
+    return typeof status === "string" ? status : "unknown";
+  };
+  const tryAttachSocket = (): void => {
+    const stream = (client as { stream?: unknown }).stream;
+    if (stream) {
+      attachRedisSocketListeners(stream, label, getClientStatus);
+    }
+  };
+
+  tryAttachSocket();
+  process.nextTick(() => {
+    queueMicrotask(tryAttachSocket);
+  });
+
+  client.on("connecting", () => {
+    tryAttachSocket();
+    // StandaloneConnector assigns client.stream in a nextTick Promise continuation;
+    // queueing a microtask after nextTick attaches before network I/O events fire.
+    process.nextTick(() => {
+      queueMicrotask(tryAttachSocket);
+    });
+  });
 
   client.on("error", (err) => {
     const safe = formatSanitizedRedisError(err);
@@ -159,6 +305,7 @@ export function attachRedisLifecycleListeners(
 
   if (logConnect) {
     client.on("connect", () => {
+      tryAttachSocket();
       console.log(`${label} connected`);
     });
   }

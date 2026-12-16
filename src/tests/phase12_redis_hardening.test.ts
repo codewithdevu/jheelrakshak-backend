@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
+import { createServer as createNetServer } from "node:net";
 import express from "express";
-import type { Redis } from "ioredis";
+import { Redis } from "ioredis";
 import { validateEnvObject } from "../config/env.js";
 import {
   createSharedRateLimiter,
@@ -16,6 +17,7 @@ import {
 } from "../config/readiness.js";
 import {
   attachRedisLifecycleListeners,
+  attachRedisSocketListeners,
   closeRedisConnections,
   formatSanitizedRedisError,
   getQueueRedisConnection,
@@ -395,6 +397,169 @@ test("6. attachRedisLifecycleListeners logs ready/error/close/end/reconnecting o
     assert.equal(combined.includes("secret.upstash.io"), false);
   } finally {
     console.error = origError;
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("7. Socket instrumentation captures TLS connect/secureConnect/end/timeout/error/close(hadError) once per socket across reconnects without leaking secrets", async () => {
+  const createMockTlsSocket = (overrides: Record<string, unknown> = {}) => {
+    const sock = new EventEmitter() as EventEmitter & {
+      encrypted: boolean;
+      authorized: boolean;
+      authorizationError: unknown;
+      alpnProtocol: string | false;
+      getProtocol: () => string | null;
+      bytesRead: number;
+      bytesWritten: number;
+      destroyed: boolean;
+    };
+    sock.encrypted = true;
+    sock.authorized = true;
+    sock.authorizationError = null;
+    sock.alpnProtocol = false;
+    sock.getProtocol = () => "TLSv1.3";
+    sock.bytesRead = 0;
+    sock.bytesWritten = 64;
+    sock.destroyed = false;
+    Object.assign(sock, overrides);
+    return sock;
+  };
+
+  const origLog = console.log;
+  const origError = console.error;
+  const infoLogs: string[] = [];
+  const errLogs: string[] = [];
+  console.log = (...args: unknown[]) => infoLogs.push(args.map((a) => JSON.stringify(a)).join(" "));
+  console.error = (...args: unknown[]) => errLogs.push(args.map((a) => JSON.stringify(a)).join(" "));
+
+  try {
+    const sock1 = createMockTlsSocket({
+      authorizationError: "AUTH SuperSecretAuth99 failed for rediss://default:SockPass@upstash-sock.upstash.io:6379",
+    });
+    const fakeClient = new EventEmitter() as EventEmitter & {
+      status: string;
+      stream?: unknown;
+    };
+    fakeClient.status = "connecting";
+    fakeClient.stream = sock1;
+
+    attachRedisLifecycleListeners(
+      fakeClient as unknown as Pick<Redis, "on">,
+      "[Redis:diag-sock]"
+    );
+
+    // Calling attachRedisSocketListeners again on the same stream must be a WeakSet no-op
+    attachRedisSocketListeners(sock1, "[Redis:diag-sock]", () => fakeClient.status);
+    assert.equal(sock1.listenerCount("connect"), 1);
+    assert.equal(sock1.listenerCount("secureConnect"), 1);
+    assert.equal(sock1.listenerCount("end"), 1);
+    assert.equal(sock1.listenerCount("timeout"), 1);
+    assert.equal(sock1.listenerCount("error"), 1);
+    assert.equal(sock1.listenerCount("close"), 1);
+
+    sock1.emit("connect");
+    sock1.emit("secureConnect");
+    sock1.emit("timeout");
+    sock1.emit(
+      "error",
+      new Error("TLS error on rediss://default:ErrSecret123@private.upstash.io:6379 AUTH TopSecretAuth")
+    );
+    sock1.emit("end");
+    sock1.destroyed = true;
+    sock1.emit("close", true);
+
+    // Simulate reconnect creating a brand-new socket instance on client.stream
+    const sock2 = createMockTlsSocket({ bytesRead: 12, bytesWritten: 48 });
+    fakeClient.status = "connecting";
+    fakeClient.emit("connecting");
+    process.nextTick(() => {
+      fakeClient.stream = sock2;
+    });
+    await new Promise((r) => setImmediate(r));
+
+    assert.equal(sock2.listenerCount("connect"), 1);
+    assert.equal(sock2.listenerCount("close"), 1);
+    sock2.emit("connect");
+    sock2.emit("secureConnect");
+    sock2.emit("end");
+    sock2.emit("close", false);
+
+    const allInfo = infoLogs.join("\n");
+    const allErr = errLogs.join("\n");
+    assert.ok(allInfo.includes("socket created (isTls=true"));
+    assert.ok(allInfo.includes("socket connect (isTls=true"));
+    assert.ok(allInfo.includes("socket secureConnect"));
+    assert.ok(allInfo.includes('"tlsProtocol":"TLSv1.3"'));
+    assert.ok(allInfo.includes('"authorized":true'));
+    assert.ok(allInfo.includes("socket end"));
+    assert.ok(allInfo.includes("socket close"));
+    assert.ok(allInfo.includes('"hadError":true'));
+    assert.ok(allInfo.includes('"hadError":false'));
+    assert.ok(allErr.includes("socket timeout"));
+    assert.ok(allErr.includes("socket error:"));
+
+    const combined = `${allInfo}\n${allErr}`;
+    assert.equal(combined.includes("SuperSecretAuth99"), false);
+    assert.equal(combined.includes("SockPass"), false);
+    assert.equal(combined.includes("upstash-sock.upstash.io"), false);
+    assert.equal(combined.includes("ErrSecret123"), false);
+    assert.equal(combined.includes("private.upstash.io"), false);
+    assert.equal(combined.includes("TopSecretAuth"), false);
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+  }
+});
+
+test("8. Real ioredis client instruments each socket across reconnects when remote closes cleanly pre-ready", async () => {
+  const srv = createNetServer((socket) => {
+    socket.once("data", () => {
+      socket.end();
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+
+  const origLog = console.log;
+  const origError = console.error;
+  const logs: string[] = [];
+  console.log = (...args: unknown[]) => logs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  console.error = (...args: unknown[]) => logs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+
+  let client: Redis | undefined;
+  try {
+    const port = (srv.address() as { port: number }).port;
+    client = new Redis(`redis://default:LoopbackSecret99@127.0.0.1:${port}`, {
+      connectTimeout: 2_000,
+      enableReadyCheck: false,
+      retryStrategy: (times) => (times > 1 ? null : 40),
+    });
+    attachRedisLifecycleListeners(client, "[Redis:loopback-diag]");
+
+    await new Promise<void>((resolve) => {
+      const doneTimer = setTimeout(resolve, 2_000);
+      doneTimer.unref();
+      client?.once("end", () => {
+        clearTimeout(doneTimer);
+        resolve();
+      });
+    });
+
+    const createdLogs = logs.filter((l) => l.includes("[Redis:loopback-diag] socket created"));
+    const closeLogs = logs.filter((l) => l.includes("[Redis:loopback-diag] socket close"));
+    const endLogs = logs.filter((l) => l.includes("[Redis:loopback-diag] socket end"));
+
+    assert.equal(createdLogs.length, 2, `Expected 2 socket created logs, got: ${JSON.stringify(logs)}`);
+    assert.equal(closeLogs.length, 2, `Expected 2 socket close logs, got: ${JSON.stringify(logs)}`);
+    assert.equal(endLogs.length, 2, `Expected 2 socket end logs, got: ${JSON.stringify(logs)}`);
+    assert.ok(closeLogs.every((l) => l.includes('"hadError":false')));
+    assert.ok(closeLogs.every((l) => l.includes('"socketEnded":true')));
+    assert.equal(logs.join("\n").includes("LoopbackSecret99"), false);
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    if (client && client.status !== "end") {
+      client.disconnect();
+    }
     await new Promise<void>((r) => srv.close(() => r()));
   }
 });
