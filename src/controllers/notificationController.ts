@@ -54,6 +54,10 @@ export async function markNotificationAsRead(
       throw new AppError("Authentication required", 401);
     }
 
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw new AppError("Invalid resource identifier", 400);
+    }
+
     const notification = await Notification.findOneAndUpdate(
       {
         _id: req.params.id,

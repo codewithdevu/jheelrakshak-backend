@@ -452,6 +452,7 @@ export async function updateWard(
           email: string;
           isActive: boolean;
         } | null | undefined = undefined;
+        let forcedOfficerUnassign = false;
 
         if (parsed.assignedOfficer !== undefined) {
           const nextOfficerId = parsed.assignedOfficer || null;
@@ -528,11 +529,36 @@ export async function updateWard(
               sessionOpts(session)
             );
           }
+        } else if (!effectiveIsActive && existingWard.assignedOfficer) {
+          // Deactivating a ward clears its officer binding and returns open complaints to manual review
+          const prevOfficerId = existingWard.assignedOfficer.toString();
+          forcedOfficerUnassign = true;
+          assignedOfficerSummary = null;
+          await User.updateOne(
+            { _id: prevOfficerId, assignedWard: existingWard._id },
+            { $set: { assignedWard: null } },
+            sessionOpts(session)
+          );
+          await Complaint.updateMany(
+            { wardId: existingWard._id, status: { $ne: "resolved" } },
+            {
+              $set: {
+                assignedOfficer: null,
+                assignmentStatus: "manual_review",
+                requiresManualAssignment: true,
+              },
+            },
+            sessionOpts(session)
+          );
         }
+
+        const wardUpdate = forcedOfficerUnassign
+          ? { ...parsed, assignedOfficer: null }
+          : parsed;
 
         const updatedWard = await Ward.findByIdAndUpdate(
           existingWard._id,
-          { $set: parsed },
+          { $set: wardUpdate },
           { returnDocument: "after", ...sessionOpts(session) }
         );
         if (!updatedWard) {
@@ -756,10 +782,11 @@ export async function updateOfficer(
           | { _id: mongoose.Types.ObjectId; name: string; code: string }
           | null
           | undefined = undefined;
+        let forcedWardUnassign = false;
+        const prevWardId = existingOfficer.assignedWard?.toString() ?? null;
 
         if (parsed.assignedWard !== undefined) {
           const nextWardId = parsed.assignedWard || null;
-          const prevWardId = existingOfficer.assignedWard?.toString() ?? null;
 
           if (nextWardId && !effectiveIsActive) {
             throw new AppError(
@@ -841,12 +868,39 @@ export async function updateOfficer(
           } else {
             targetWardSummary = null;
           }
+        } else if (!effectiveIsActive && (prevWardId || mongoose.connection.readyState === 1)) {
+          // Deactivating an officer clears their ward binding and returns open complaints to manual review
+          if (prevWardId) {
+            forcedWardUnassign = true;
+            targetWardSummary = null;
+            await Ward.updateOne(
+              { _id: prevWardId, assignedOfficer: existingOfficer._id },
+              { $set: { assignedOfficer: null } },
+              sessionOpts(session)
+            );
+          }
+          await Complaint.updateMany(
+            {
+              assignedOfficer: existingOfficer._id,
+              status: { $ne: "resolved" },
+            },
+            {
+              $set: {
+                assignedOfficer: null,
+                assignmentStatus: "manual_review",
+                requiresManualAssignment: true,
+              },
+            },
+            sessionOpts(session)
+          );
         }
 
         const updatePayload: {
           $set: typeof parsed;
           $inc?: { tokenVersion: number };
-        } = { $set: parsed };
+        } = {
+          $set: forcedWardUnassign ? { ...parsed, assignedWard: null } : parsed,
+        };
         if (parsed.isActive === false) {
           updatePayload.$inc = { tokenVersion: 1 };
         }

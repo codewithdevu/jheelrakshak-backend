@@ -387,6 +387,11 @@ test("8. Distributed lock renews lease for callbacks exceeding TTL, blocks concu
   let maxConcurrent = 0;
   let active = 0;
 
+  let markHolderAcquired!: () => void;
+  const holderAcquired = new Promise<void>((resolve) => {
+    markHolderAcquired = resolve;
+  });
+
   // Holder A runs 420ms (~2.8x original 150ms TTL)
   const holderPromise = withDistributedLock(
     {
@@ -400,6 +405,7 @@ test("8. Distributed lock renews lease for callbacks exceeding TTL, blocks concu
       active++;
       maxConcurrent = Math.max(maxConcurrent, active);
       events.push("A:start");
+      markHolderAcquired();
       await new Promise((r) => setTimeout(r, 420));
       events.push("A:end");
       active--;
@@ -407,8 +413,8 @@ test("8. Distributed lock renews lease for callbacks exceeding TTL, blocks concu
     }
   );
 
-  // Wait 40ms so A owns the lock, then B tries short-timeout acquisition spanning past A's original 150ms TTL (40+200 = 240ms > 150ms)
-  await new Promise((r) => setTimeout(r, 40));
+  // Wait until A owns the lock, then B tries short-timeout acquisition spanning past A's original 150ms TTL (200ms > 150ms)
+  await holderAcquired;
   await assert.rejects(
     () =>
       acquireDistributedLock({

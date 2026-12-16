@@ -310,24 +310,32 @@ export function startComplaintWorker(
       err.message
     );
     if (job?.data?.mongoId) {
+      const maxAttempts = job.opts?.attempts ?? 1;
+      const attemptsMade = job.attemptsMade ?? maxAttempts;
+      const isFinalFailure = attemptsMade >= maxAttempts;
+
       await Complaint.findByIdAndUpdate(job.data.mongoId, {
-        processingStatus: "failed",
+        processingStatus: isFinalFailure ? "failed" : "queued",
         $push: {
           processingHistory: {
             step: "worker_execution",
             status: "failed",
-            message: err.message,
+            message: isFinalFailure
+              ? err.message
+              : `Attempt ${attemptsMade}/${maxAttempts} failed; retry scheduled`,
             timestamp: new Date(),
           },
         },
       }).catch(() => { });
 
-      complaintEventBus.emitComplaintEvent("complaint.processing_failed", {
-        complaintId: job.data.complaintId,
-        mongoId: job.data.mongoId,
-        reason: err.message,
-        timestamp: new Date().toISOString(),
-      });
+      if (isFinalFailure) {
+        complaintEventBus.emitComplaintEvent("complaint.processing_failed", {
+          complaintId: job.data.complaintId,
+          mongoId: job.data.mongoId,
+          reason: err.message,
+          timestamp: new Date().toISOString(),
+        });
+      }
     }
   });
 
@@ -350,10 +358,13 @@ export async function recoverUnprocessedComplaints(
 
   let reenqueuedOutbox = 0;
   for (const c of unqueued) {
-    await enqueueComplaintProcessing({
-      complaintId: c.complaintId,
-      mongoId: c._id.toString(),
-    });
+    await enqueueComplaintProcessing(
+      {
+        complaintId: c.complaintId,
+        mongoId: c._id.toString(),
+      },
+      { forceRequeue: true }
+    );
     await Complaint.findByIdAndUpdate(c._id, { enqueuedAt: new Date() });
     reenqueuedOutbox++;
   }
@@ -393,10 +404,13 @@ export async function recoverUnprocessedComplaints(
     );
     if (!claimed) continue;
 
-    await enqueueComplaintProcessing({
-      complaintId: c.complaintId,
-      mongoId: c._id.toString(),
-    });
+    await enqueueComplaintProcessing(
+      {
+        complaintId: c.complaintId,
+        mongoId: c._id.toString(),
+      },
+      { forceRequeue: true }
+    );
     recoveredStale++;
   }
 

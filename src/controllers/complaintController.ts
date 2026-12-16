@@ -283,6 +283,7 @@ export async function getMyComplaints(
     const [complaints, counts] = await Promise.all([
       Complaint.find({ citizenId: citizenObjectId })
         .sort({ createdAt: -1 })
+        .limit(100)
         .lean(),
       Complaint.aggregate<{ _id: string; count: number }>([
         { $match: { citizenId: citizenObjectId } },
@@ -291,16 +292,20 @@ export async function getMyComplaints(
     ]);
 
     const summary = {
-      total: complaints.length,
+      total: 0,
       pending: 0,
       in_progress: 0,
       resolved: 0,
     };
 
     for (const item of counts) {
+      summary.total += item.count;
       if (item._id === "pending") summary.pending = item.count;
       if (item._id === "in_progress") summary.in_progress = item.count;
       if (item._id === "resolved") summary.resolved = item.count;
+    }
+    if (counts.length === 0 && complaints.length > 0) {
+      summary.total = complaints.length;
     }
 
     const formattedComplaints = await formatComplaintsForResponse(complaints);
@@ -344,6 +349,9 @@ export async function getComplaintById(
     }
 
     const { id } = req.params;
+    if (!mongoose.isValidObjectId(id)) {
+      throw new AppError("Invalid resource identifier", 400);
+    }
     const complaint = await Complaint.findById(id).lean();
 
     if (!complaint) {
@@ -445,6 +453,7 @@ export async function getAssignedComplaints(
     if (typeof req.query.search === "string" && req.query.search.trim()) {
       const escaped = req.query.search
         .trim()
+        .slice(0, 100)
         .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       query.complaintId = { $regex: escaped, $options: "i" };
     }
@@ -455,7 +464,10 @@ export async function getAssignedComplaints(
         { $match: scopeFilter },
         { $group: { _id: "$status", count: { $sum: 1 } } },
       ]),
-      Complaint.countDocuments({ ...scopeFilter, priority: "high" }),
+      Complaint.countDocuments({
+        ...scopeFilter,
+        priority: { $in: ["high", "critical"] },
+      }),
     ]);
 
     const summary = {
@@ -499,6 +511,9 @@ export async function updateComplaintStatus(
       throw new AppError("Authentication required", 401);
     }
 
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw new AppError("Invalid resource identifier", 400);
+    }
     const parsed = statusUpdateSchema.parse(req.body);
     const complaint = await Complaint.findById(req.params.id);
 
@@ -520,10 +535,13 @@ export async function updateComplaintStatus(
       );
     }
 
+    const previousStatus = complaint.status;
     complaint.status = parsed.status;
     complaint.statusHistory.push({
+      previousStatus,
       status: parsed.status,
       updatedBy: new mongoose.Types.ObjectId(req.user.id),
+      updatedByRole: req.user.role,
       note: parsed.note || "Officer started working on the complaint",
       timestamp: new Date(),
     });
@@ -589,6 +607,10 @@ export async function resolveComplaint(
   try {
     if (!req.user) {
       throw new AppError("Authentication required", 401);
+    }
+
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw new AppError("Invalid resource identifier", 400);
     }
 
     if (!req.file) {

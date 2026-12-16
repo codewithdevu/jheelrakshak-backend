@@ -34,9 +34,23 @@ export function getComplaintQueue(): Queue<ProcessComplaintJobData> {
 }
 
 export async function enqueueComplaintProcessing(
-  data: ProcessComplaintJobData
+  data: ProcessComplaintJobData,
+  options: { forceRequeue?: boolean } = {}
 ): Promise<void> {
   const queue = getComplaintQueue();
+  if (options.forceRequeue && typeof queue.getJob === "function") {
+    try {
+      const existingJob = await queue.getJob(data.complaintId);
+      if (existingJob) {
+        const state = await existingJob.getState().catch(() => null);
+        if (state === "failed" || state === "completed") {
+          await existingJob.remove().catch(() => {});
+        }
+      }
+    } catch {
+      // Proceed to queue.add so deduplication still handles active/waiting jobs
+    }
+  }
   await queue.add(PROCESS_NEW_COMPLAINT_QUEUE, data, {
     jobId: data.complaintId,
   });
