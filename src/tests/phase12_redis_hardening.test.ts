@@ -22,6 +22,7 @@ import {
   formatSanitizedRedisError,
   getQueueRedisConnection,
   getWorkerRedisConnection,
+  parseSanitizedRespPreview,
   REDIS_CONNECT_TIMEOUT_MS,
   REDIS_KEEP_ALIVE_MS,
   sanitizeRedisLogText,
@@ -561,5 +562,149 @@ test("8. Real ioredis client instruments each socket across reconnects when remo
       client.disconnect();
     }
     await new Promise<void>((r) => srv.close(() => r()));
+  }
+});
+
+test("9. parseSanitizedRespPreview decodes RESP error frames safely and redacts secrets without exposing bulk values", () => {
+  const errBuf = Buffer.from("-ERR max daily request limit exceeded\r\n", "utf8");
+  assert.equal(errBuf.length, 39);
+  const parsedErr = parseSanitizedRespPreview(errBuf);
+  assert.equal(parsedErr.byteLength, 39);
+  assert.deepEqual(parsedErr.frames, [
+    { type: "error", message: "ERR max daily request limit exceeded" },
+  ]);
+
+  const blobErrBody = "ERR token=TokSecret99 host=rediss://u:p@x.upstash.io";
+  const leakyPipeline = Buffer.from(
+    "+OK\r\n" +
+      "-ERR AUTH SuperSecretAuth77 for rediss://default:PwdSecret@leak.upstash.io:6379\r\n" +
+      `!${Buffer.byteLength(blobErrBody, "utf8")}\r\n${blobErrBody}\r\n` +
+      "$14\r\nSecretUserVal1\r\n",
+    "utf8"
+  );
+  const parsedPipeline = parseSanitizedRespPreview(leakyPipeline);
+  assert.deepEqual(parsedPipeline.frames[0], { type: "ok" });
+  assert.equal(parsedPipeline.frames[1].type, "error");
+  assert.equal(parsedPipeline.frames[2].type, "blob_error");
+  assert.deepEqual(parsedPipeline.frames[3], { type: "bulk_string", length: 14 });
+
+  const serialized = JSON.stringify(parsedPipeline);
+  assert.equal(serialized.includes("SuperSecretAuth77"), false);
+  assert.equal(serialized.includes("PwdSecret"), false);
+  assert.equal(serialized.includes("leak.upstash.io"), false);
+  assert.equal(serialized.includes("TokSecret99"), false);
+  assert.equal(serialized.includes("SecretUserVal1"), false);
+
+  const nonResp = parseSanitizedRespPreview(
+    Buffer.from("HTTP/1.1 403 Forbidden password=HttpSecret12", "utf8")
+  );
+  assert.equal(nonResp.frames[0].type, "raw");
+  assert.equal(JSON.stringify(nonResp).includes("HttpSecret12"), false);
+});
+
+test("10. Pre-ready data observer logs sanitized RESP error on early server close without consuming data, and stops on ready", async () => {
+  // Case A: Server sends 43-byte RESP error and closes cleanly during ioredis v6 handshake
+  const respErrorPayload = "-ERR test handshake limit reached 1234567\r\n";
+  assert.equal(Buffer.byteLength(respErrorPayload, "utf8"), 43);
+
+  const errSrv = createNetServer((socket) => {
+    socket.once("data", () => {
+      socket.end(respErrorPayload);
+    });
+  });
+  await new Promise<void>((r) => errSrv.listen(0, "127.0.0.1", r));
+
+  const origLog = console.log;
+  const origError = console.error;
+  const logs: string[] = [];
+  console.log = (...args: unknown[]) =>
+    logs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  console.error = (...args: unknown[]) =>
+    logs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+
+  let errClient: Redis | undefined;
+  try {
+    const port = (errSrv.address() as { port: number }).port;
+    errClient = new Redis(`redis://default:SecretToken88@127.0.0.1:${port}`, {
+      connectTimeout: 2_000,
+      enableReadyCheck: false,
+      retryStrategy: () => null,
+    });
+    attachRedisLifecycleListeners(errClient, "[Redis:resp43-diag]");
+
+    await new Promise<void>((resolve) => {
+      const t = setTimeout(resolve, 2_000);
+      t.unref();
+      errClient?.once("end", () => {
+        clearTimeout(t);
+        resolve();
+      });
+    });
+
+    const respLogs = logs.filter((l) =>
+      l.includes("[Redis:resp43-diag] socket pre-ready response")
+    );
+    assert.equal(respLogs.length, 1, `Expected 1 pre-ready response log, got: ${JSON.stringify(logs)}`);
+    assert.ok(respLogs[0].includes('"byteLength":43'));
+    assert.ok(respLogs[0].includes("ERR test handshake limit reached 1234567"));
+    assert.equal(logs.join("\n").includes("SecretToken88"), false);
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    if (errClient && errClient.status !== "end") {
+      errClient.disconnect();
+    }
+    await new Promise<void>((r) => errSrv.close(() => r()));
+  }
+
+  // Case B: Healthy server completes RESP3 HELLO handshake cleanly without data interference or post-ready logging
+  const okSrv = createNetServer((socket) => {
+    socket.on("data", (buf) => {
+      const req = buf.toString("utf8");
+      let replies = "";
+      if (req.toLowerCase().includes("hello")) {
+        replies += "%2\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:3\r\n";
+      }
+      if (req.includes("LIB-VER")) replies += "+OK\r\n";
+      if (req.includes("LIB-NAME")) replies += "+OK\r\n";
+      if (req.includes("MAINT_NOTIFICATIONS")) replies += "+OK\r\n";
+      if (req.toLowerCase().includes("ping")) replies += "+PONG\r\n";
+      if (replies) socket.write(replies);
+    });
+  });
+  await new Promise<void>((r) => okSrv.listen(0, "127.0.0.1", r));
+
+  const healthyLogs: string[] = [];
+  console.log = (...args: unknown[]) =>
+    healthyLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+  console.error = (...args: unknown[]) =>
+    healthyLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
+
+  let okClient: Redis | undefined;
+  try {
+    const port = (okSrv.address() as { port: number }).port;
+    okClient = new Redis(`redis://default:HealthyPass@127.0.0.1:${port}`, {
+      connectTimeout: 2_000,
+      enableReadyCheck: false,
+      retryStrategy: () => null,
+    });
+    attachRedisLifecycleListeners(okClient, "[Redis:healthy-diag]");
+
+    const pong = await okClient.ping();
+    assert.equal(pong, "PONG");
+    okClient.disconnect();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(
+      healthyLogs.some((l) => l.includes("socket pre-ready response")),
+      false
+    );
+  } finally {
+    console.log = origLog;
+    console.error = origError;
+    if (okClient && okClient.status !== "end") {
+      okClient.disconnect();
+    }
+    await new Promise<void>((r) => okSrv.close(() => r()));
   }
 });
