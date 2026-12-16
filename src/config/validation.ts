@@ -80,5 +80,20 @@ export function validateRedisConnectionUrl(
     return { valid: false, reason: "Production REDIS_URL cannot target localhost" };
   }
 
+  if (requireNonLocal) {
+    const normalizedHost = parsed.hostname
+      .trim()
+      .toLowerCase()
+      .replace(/\.$/, "");
+    const isUpstashHost =
+      normalizedHost === "upstash.io" || normalizedHost.endsWith(".upstash.io");
+    if (isUpstashHost && parsed.protocol !== "rediss:") {
+      return {
+        valid: false,
+        reason: "Production Upstash REDIS_URL must use rediss:// (TLS)",
+      };
+    }
+  }
+
   return { valid: true };
 }

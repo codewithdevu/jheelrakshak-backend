@@ -1,7 +1,9 @@
 import { Request, Response } from "express";
 import mongoose from "mongoose";
 import { validateEnvObject } from "./env.js";
-import { getQueueRedisConnection } from "./redis.js";
+import { getQueueRedisConnection, REDIS_CONNECT_TIMEOUT_MS } from "./redis.js";
+
+export const READINESS_REDIS_TIMEOUT_MS = REDIS_CONNECT_TIMEOUT_MS;
 
 export type CheckState = "ok" | "fail";
 
@@ -14,10 +16,16 @@ export interface ReadinessResult {
   };
 }
 
+export interface ReadinessRedisClient {
+  status?: string;
+  ping: () => Promise<unknown>;
+}
+
 export interface ReadinessDeps {
   validateConfig?: () => boolean;
   checkMongo?: () => Promise<boolean>;
   checkRedis?: () => Promise<boolean>;
+  getRedisClient?: () => ReadinessRedisClient;
   timeoutMs?: number;
 }
 
@@ -53,18 +61,39 @@ async function defaultCheckMongo(timeoutMs: number): Promise<boolean> {
   }, timeoutMs);
 }
 
-async function defaultCheckRedis(timeoutMs: number): Promise<boolean> {
-  return runBoundedCheck(async () => {
-    const redis = getQueueRedisConnection();
-    const pong = await redis.ping();
-    return pong === "PONG";
+async function defaultCheckRedis(
+  timeoutMs: number,
+  getRedisClient: () => ReadinessRedisClient = getQueueRedisConnection
+): Promise<boolean> {
+  let settled = false;
+  let client: ReadinessRedisClient | undefined;
+  const ok = await runBoundedCheck(async () => {
+    try {
+      client = getRedisClient();
+      const pong = await client.ping();
+      settled = true;
+      return pong === "PONG";
+    } catch (err) {
+      settled = true;
+      console.error(
+        "[Readiness:redis] ping failed:",
+        err instanceof Error ? err.name : "UnknownError"
+      );
+      return false;
+    }
   }, timeoutMs);
+  if (!ok && !settled) {
+    const status = client?.status || "unknown";
+    console.error(`[Readiness:redis] ping timed out (status=${status})`);
+  }
+  return ok;
 }
 
 export async function evaluateReadiness(
   deps: ReadinessDeps = {}
 ): Promise<ReadinessResult> {
-  const timeoutMs = deps.timeoutMs ?? 2_000;
+  const mongoTimeoutMs = deps.timeoutMs ?? 2_000;
+  const redisTimeoutMs = deps.timeoutMs ?? READINESS_REDIS_TIMEOUT_MS;
   const configOk = (() => {
     try {
       return deps.validateConfig
@@ -77,11 +106,11 @@ export async function evaluateReadiness(
 
   const [mongoOk, redisOk] = await Promise.all([
     deps.checkMongo
-      ? runBoundedCheck(deps.checkMongo, timeoutMs)
-      : defaultCheckMongo(timeoutMs),
+      ? runBoundedCheck(deps.checkMongo, mongoTimeoutMs)
+      : defaultCheckMongo(mongoTimeoutMs),
     deps.checkRedis
-      ? runBoundedCheck(deps.checkRedis, timeoutMs)
-      : defaultCheckRedis(timeoutMs),
+      ? runBoundedCheck(deps.checkRedis, redisTimeoutMs)
+      : defaultCheckRedis(redisTimeoutMs, deps.getRedisClient),
   ]);
 
   const checks: ReadinessResult["checks"] = {

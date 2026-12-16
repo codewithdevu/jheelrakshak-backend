@@ -3,7 +3,11 @@ import jwt, { JwtPayload } from "jsonwebtoken";
 import { Redis } from "ioredis";
 import { Server as SocketIOServer, Socket } from "socket.io";
 import { env } from "../config/env.js";
-import { getQueueRedisConnection } from "../config/redis.js";
+import {
+  getQueueRedisConnection,
+  REDIS_CONNECT_TIMEOUT_MS,
+  REDIS_KEEP_ALIVE_MS,
+} from "../config/redis.js";
 import { User, UserRole } from "../models/User.js";
 import {
   complaintEventBus,
@@ -258,6 +262,8 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
   // Pre-warm publisher connection and subscribe to Redis Pub/Sub
   void getQueueRedisConnection();
   subscriberRedis = new Redis(env.REDIS_URL, {
+    connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
+    keepAlive: REDIS_KEEP_ALIVE_MS,
     maxRetriesPerRequest: null,
     enableReadyCheck: false,
     retryStrategy(times) {
@@ -271,6 +277,14 @@ export function initSocketServer(httpServer: HttpServer): SocketIOServer {
 
   subscriberRedis.on("error", (err) => {
     console.error("[SocketIO:RedisSub] error:", err.message);
+  });
+
+  subscriberRedis.on("ready", () => {
+    console.log("[SocketIO:RedisSub] ready");
+  });
+
+  subscriberRedis.on("reconnecting", (delayMs: number) => {
+    console.log(`[SocketIO:RedisSub] reconnecting (delay=${delayMs}ms)`);
   });
 
   subscriberRedis.subscribe(EVENTS_CHANNEL).catch(() => {});

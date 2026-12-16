@@ -1,0 +1,266 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import express from "express";
+import type { Redis } from "ioredis";
+import { validateEnvObject } from "../config/env.js";
+import {
+  createSharedRateLimiter,
+  RATE_LIMIT_RUNTIME_TIMEOUT_MS,
+  RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS,
+} from "../config/rateLimiter.js";
+import {
+  evaluateReadiness,
+  READINESS_REDIS_TIMEOUT_MS,
+} from "../config/readiness.js";
+import {
+  closeRedisConnections,
+  getQueueRedisConnection,
+  getWorkerRedisConnection,
+  REDIS_CONNECT_TIMEOUT_MS,
+  REDIS_KEEP_ALIVE_MS,
+} from "../config/redis.js";
+import { validateRedisConnectionUrl } from "../config/validation.js";
+import { errorHandler } from "../middleware/errorHandler.js";
+
+test.after(async () => {
+  await closeRedisConnections().catch(() => {});
+});
+
+function baseProdEnv(
+  overrides: Record<string, string | undefined> = {}
+): Record<string, string | undefined> {
+  return {
+    NODE_ENV: "production",
+    PORT: "5000",
+    MONGODB_URI:
+      "mongodb+srv://produser:p4ssw0rdXYZ@prodcluster.mongodb.net/jheelrakshak_prod?retryWrites=true&w=majority",
+    JWT_SECRET: "K9x!mP4#vR8@qL2$zN7&wT5^yB3*dF6!",
+    JWT_EXPIRES_IN: "7d",
+    FRONTEND_URL: "https://jheelrakshak.vercel.app",
+    CLOUDINARY_CLOUD_NAME: "jheel-prod-cloud",
+    CLOUDINARY_API_KEY: "918273645512345",
+    CLOUDINARY_API_SECRET: "cL0ud1nAryS3cr3tV4lu3Key99",
+    CLOUDINARY_FOLDER: "jheelrakshak/complaints",
+    REDIS_URL: "rediss://default:r3d1sToken99@upstash-prod.upstash.io:6379",
+    BULLMQ_QUEUE_PREFIX: "jheelrakshak_prod",
+    ...overrides,
+  };
+}
+
+test("1. Upstash hosts require rediss:// in production while preserving non-Upstash providers and dev/test URLs", () => {
+  const nonTlsUpstash = validateRedisConnectionUrl(
+    "redis://default:secretToken@mumbai-db.upstash.io:6379",
+    true
+  );
+  assert.equal(nonTlsUpstash.valid, false);
+  assert.match(nonTlsUpstash.reason || "", /rediss:\/\//);
+
+  const trailingDotUpstash = validateRedisConnectionUrl(
+    "redis://default:secretToken@mumbai-db.upstash.io.:6379",
+    true
+  );
+  assert.equal(trailingDotUpstash.valid, false);
+
+  const prodUpstashEnv = validateEnvObject(
+    baseProdEnv({
+      REDIS_URL: "redis://default:r3d1sToken99@upstash-prod.upstash.io:6379",
+    })
+  );
+  assert.equal(prodUpstashEnv.success, false);
+
+  const validUpstash = validateRedisConnectionUrl(
+    "rediss://default:secretToken@mumbai-db.upstash.io:6379",
+    true
+  );
+  assert.equal(validUpstash.valid, true);
+
+  const otherProdProvider = validateRedisConnectionUrl(
+    "redis://user:secretToken@redis-internal.render.com:6379",
+    true
+  );
+  assert.equal(otherProdProvider.valid, true);
+
+  const devNonTlsUpstash = validateRedisConnectionUrl(
+    "redis://default:secretToken@mumbai-db.upstash.io:6379",
+    false
+  );
+  assert.equal(devNonTlsUpstash.valid, true);
+});
+
+test("2. Queue and Worker Redis connections preserve BullMQ compatibility, 10s keepAlive, and ready/reconnecting logs", () => {
+  assert.equal(REDIS_CONNECT_TIMEOUT_MS, 5_000);
+  assert.equal(REDIS_KEEP_ALIVE_MS, 10_000);
+
+  const queueClient = getQueueRedisConnection();
+  assert.equal(queueClient.options.connectTimeout, 5_000);
+  assert.equal(queueClient.options.keepAlive, 10_000);
+  assert.equal(queueClient.options.maxRetriesPerRequest, 3);
+  assert.equal(queueClient.options.enableReadyCheck, false);
+
+  const workerClient = getWorkerRedisConnection();
+  assert.equal(workerClient.options.connectTimeout, 5_000);
+  assert.equal(workerClient.options.keepAlive, 10_000);
+  assert.equal(workerClient.options.maxRetriesPerRequest, null);
+  assert.equal(workerClient.options.enableReadyCheck, false);
+
+  const origLog = console.log;
+  const logged: string[] = [];
+  console.log = (...args: unknown[]) => {
+    logged.push(args.map(String).join(" "));
+  };
+  try {
+    queueClient.emit("ready");
+    queueClient.emit("reconnecting", 400);
+    assert.ok(logged.includes("[Redis:queue] ready"));
+    assert.ok(logged.includes("[Redis:queue] reconnecting (delay=400ms)"));
+  } finally {
+    console.log = origLog;
+  }
+});
+
+test("3. Redis readiness uses 5000ms timeout while MongoDB stays 2000ms, logs timeout status and error names safely without leaking secrets", async () => {
+  assert.equal(REDIS_CONNECT_TIMEOUT_MS, 5_000);
+  assert.equal(READINESS_REDIS_TIMEOUT_MS, 5_000);
+
+  // Mongo times out at 2000ms while Redis >2000ms succeeds cleanly under 5000ms budget
+  const mongoTimeoutRedisOk = await evaluateReadiness({
+    validateConfig: () => true,
+    checkMongo: () => new Promise<boolean>(() => {}),
+    checkRedis: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 2_150));
+      return true;
+    },
+  });
+  assert.equal(mongoTimeoutRedisOk.ready, false);
+  assert.deepEqual(mongoTimeoutRedisOk.checks, {
+    config: "ok",
+    mongodb: "fail",
+    redis: "ok",
+  });
+
+  // Timeout classification logs [Readiness:redis] ping timed out (status=<client.status>) with zero secret leakage
+  const origError = console.error;
+  const errLogs: string[] = [];
+  console.error = (...args: unknown[]) => {
+    errLogs.push(args.map(String).join(" "));
+  };
+  try {
+    const timedOut = await evaluateReadiness({
+      validateConfig: () => true,
+      checkMongo: async () => true,
+      getRedisClient: () => ({
+        status: "reconnecting",
+        ping: () => new Promise<string>(() => {}),
+      }),
+      timeoutMs: 40,
+    });
+    assert.equal(timedOut.ready, false);
+    assert.equal(timedOut.checks.redis, "fail");
+    assert.ok(
+      errLogs.some((line) =>
+        line.includes("[Readiness:redis] ping timed out (status=reconnecting)")
+      ),
+      `Expected timeout status log, got: ${JSON.stringify(errLogs)}`
+    );
+
+    // Rejected PING logs only redacted error name, never URL/credentials/hostname/raw message
+    errLogs.length = 0;
+    const secretErr = new Error(
+      "Connection failed for rediss://default:TopSecretToken99@private-host.upstash.io:6379"
+    );
+    secretErr.name = "MaxRetriesPerRequestError";
+
+    const rejected = await evaluateReadiness({
+      validateConfig: () => true,
+      checkMongo: async () => true,
+      getRedisClient: () => ({
+        status: "close",
+        ping: async () => {
+          throw secretErr;
+        },
+      }),
+    });
+    assert.equal(rejected.ready, false);
+    assert.equal(rejected.checks.redis, "fail");
+    const joined = errLogs.join("\n");
+    assert.equal(joined.includes("[Readiness:redis] ping failed: MaxRetriesPerRequestError"), true);
+    assert.equal(joined.includes("rediss://"), false);
+    assert.equal(joined.includes("TopSecretToken99"), false);
+    assert.equal(joined.includes("private-host.upstash.io"), false);
+  } finally {
+    console.error = origError;
+  }
+});
+
+test("4. Rate limiter grants 5000ms budget to post-reconnect NOSCRIPT SCRIPT LOAD while preserving 2000ms runtime timeout and 503 fail-closed", async () => {
+  assert.equal(RATE_LIMIT_RUNTIME_TIMEOUT_MS, 2_000);
+  assert.equal(RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS, 5_000);
+
+  let scriptLoadCalls = 0;
+  let forceNoScriptOnce = false;
+  let stallEvalSha = false;
+
+  const mockRedis = {
+    call: async (cmd: string, subcmd?: string) => {
+      if (cmd === "SCRIPT" && subcmd === "LOAD") {
+        scriptLoadCalls++;
+        if (scriptLoadCalls > 2) {
+          // Simulate slow post-reconnect TLS/SCRIPT LOAD reload (>2000ms, <5000ms)
+          await new Promise((r) => setTimeout(r, 2_150));
+        }
+        return `sha-${scriptLoadCalls}`;
+      }
+      if (cmd === "EVALSHA") {
+        if (stallEvalSha) {
+          return await new Promise(() => {});
+        }
+        if (forceNoScriptOnce) {
+          forceNoScriptOnce = false;
+          throw new Error("NOSCRIPT No matching script. Please use EVAL.");
+        }
+        return [1, 60_000];
+      }
+      return "OK";
+    },
+  } as unknown as Redis;
+
+  const limiter = createSharedRateLimiter({
+    scope: "noscript-reload-test",
+    prefix: `rl:jheelrakshak_test:noscript:${Date.now()}:`,
+    windowMs: 60_000,
+    max: 10,
+    failureMode: "fail-closed",
+    getRedisClient: () => mockRedis,
+  });
+
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(scriptLoadCalls, 2);
+
+  const testApp = express();
+  testApp.use(limiter);
+  testApp.get("/api/test", (_req, res) => res.status(200).json({ ok: true }));
+  testApp.use(errorHandler);
+
+  const srv = createServer(testApp);
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  try {
+    const baseUrl = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
+
+    // Trigger NOSCRIPT on EVALSHA -> slow post-reconnect SCRIPT LOAD (>2000ms, <5000ms) recovers and returns 200
+    forceNoScriptOnce = true;
+    const recoveredRes = await fetch(`${baseUrl}/api/test`);
+    assert.equal(recoveredRes.status, 200);
+    assert.equal(scriptLoadCalls, 3);
+
+    // Normal runtime EVALSHA stall still times out at ~2000ms and fails closed with 503
+    stallEvalSha = true;
+    const t0 = Date.now();
+    const failRes = await fetch(`${baseUrl}/api/test`);
+    const elapsedMs = Date.now() - t0;
+    assert.equal(failRes.status, 503);
+    assert.ok(elapsedMs >= 1_900 && elapsedMs < 3_000, `Unexpected elapsed=${elapsedMs}ms`);
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+  }
+});

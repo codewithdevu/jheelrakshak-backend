@@ -91,22 +91,42 @@ export function createSharedRateLimiter(
     scriptLoadTimeoutMs = RATE_LIMIT_SCRIPT_LOAD_TIMEOUT_MS,
   } = config;
 
-  // Allow the bounded 5000ms window ONLY for the two initial RedisStore SCRIPT LOAD calls.
+  // Allow the bounded 5000ms window for the two initial RedisStore SCRIPT LOAD calls
+  // and any subsequent NOSCRIPT recovery SCRIPT LOAD reloads after Redis reconnect.
   let initialScriptLoadsUsed = 0;
+  let pendingNoScriptReload = 0;
 
   const store = new RedisStore({
     prefix,
     sendCommand: async (...args: string[]): Promise<RedisReply> => {
       const client = getRedisClient();
-      const useInitialScriptTimeout =
-        isScriptLoadCommand(args) && initialScriptLoadsUsed < 2;
-      if (useInitialScriptTimeout) {
-        initialScriptLoadsUsed++;
+      const isScriptLoad = isScriptLoadCommand(args);
+      let useExtendedScriptTimeout = false;
+      if (isScriptLoad) {
+        if (initialScriptLoadsUsed < 2) {
+          initialScriptLoadsUsed++;
+          useExtendedScriptTimeout = true;
+        } else if (pendingNoScriptReload > 0) {
+          pendingNoScriptReload--;
+          useExtendedScriptTimeout = true;
+        }
       }
-      const timeoutMs = useInitialScriptTimeout
+      const timeoutMs = useExtendedScriptTimeout
         ? scriptLoadTimeoutMs
         : commandTimeoutMs;
-      return callRedisWithTimeout(client, args, timeoutMs);
+      try {
+        return await callRedisWithTimeout(client, args, timeoutMs);
+      } catch (err) {
+        if (isScriptLoad) {
+          pendingNoScriptReload = Math.min(2, pendingNoScriptReload + 1);
+        } else if (
+          err instanceof Error &&
+          /^NOSCRIPT(?:\s|$)/i.test(err.message)
+        ) {
+          pendingNoScriptReload = Math.min(2, pendingNoScriptReload + 1);
+        }
+        throw err;
+      }
     },
   });
 

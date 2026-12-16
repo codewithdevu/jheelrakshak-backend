@@ -2,10 +2,12 @@ import { Redis } from "ioredis";
 import { env } from "./env.js";
 
 export const REDIS_CONNECT_TIMEOUT_MS = 5_000;
+export const REDIS_KEEP_ALIVE_MS = 10_000;
 
 function createRedisConnection(role: "queue" | "worker"): Redis {
   const client = new Redis(env.REDIS_URL, {
     connectTimeout: REDIS_CONNECT_TIMEOUT_MS,
+    keepAlive: REDIS_KEEP_ALIVE_MS,
     maxRetriesPerRequest: role === "worker" ? null : 3,
     enableReadyCheck: false,
     retryStrategy(times) {
@@ -24,6 +26,14 @@ function createRedisConnection(role: "queue" | "worker"): Redis {
 
   client.on("connect", () => {
     console.log(`[Redis:${role}] connected`);
+  });
+
+  client.on("ready", () => {
+    console.log(`[Redis:${role}] ready`);
+  });
+
+  client.on("reconnecting", (delayMs: number) => {
+    console.log(`[Redis:${role}] reconnecting (delay=${delayMs}ms)`);
   });
 
   return client;
