@@ -40,6 +40,8 @@ function buildEnvSchema(rawEnv: Record<string, string | undefined>) {
         .string()
         .min(32, "JWT_SECRET must be at least 32 characters"),
       JWT_EXPIRES_IN: z.string().default("7d"),
+      JWT_ACCESS_EXPIRES_IN: z.string().default("15m"),
+      JWT_REFRESH_EXPIRES_IN: z.string().optional(),
       FRONTEND_URL: z.string().default("http://localhost:3000"),
       CLOUDINARY_CLOUD_NAME: z.string().optional(),
       CLOUDINARY_API_KEY: z.string().optional(),
@@ -224,6 +226,9 @@ if (!parsed.success) {
 
 export const env = {
   ...parsed.data,
+  JWT_ACCESS_EXPIRES_IN: parsed.data.JWT_ACCESS_EXPIRES_IN || "15m",
+  JWT_REFRESH_EXPIRES_IN:
+    parsed.data.JWT_REFRESH_EXPIRES_IN || parsed.data.JWT_EXPIRES_IN || "7d",
   CLOUDINARY_FOLDER: parsed.data.CLOUDINARY_FOLDER || "jheelrakshak/complaints",
   BULLMQ_QUEUE_PREFIX: parsed.data.BULLMQ_QUEUE_PREFIX || "bull",
 };

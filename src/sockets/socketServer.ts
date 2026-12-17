@@ -1,5 +1,4 @@
 import { Server as HttpServer } from "node:http";
-import jwt, { JwtPayload } from "jsonwebtoken";
 import { Redis } from "ioredis";
 import { Server as SocketIOServer, Socket } from "socket.io";
 import { env } from "../config/env.js";
@@ -16,6 +15,10 @@ import {
   ComplaintEventPayload,
   EVENTS_CHANNEL,
 } from "../services/eventEmitter.js";
+import {
+  AccessTokenPayload,
+  verifyAccessToken,
+} from "../services/tokenService.js";
 
 interface SocketUser {
   id: string;
@@ -25,25 +28,6 @@ interface SocketUser {
 
 interface AuthenticatedSocket extends Socket {
   user?: SocketUser;
-}
-
-interface TokenPayload extends JwtPayload {
-  userId: string;
-  role: UserRole;
-  tokenVersion?: number;
-}
-
-function parseCookies(cookieHeader?: string): Record<string, string> {
-  if (!cookieHeader) return {};
-  const result: Record<string, string> = {};
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    const key = part.slice(0, idx).trim();
-    const val = decodeURIComponent(part.slice(idx + 1).trim());
-    result[key] = val;
-  }
-  return result;
 }
 
 export function getAuthorizedRoomsForUser(user: SocketUser): string[] {
@@ -128,13 +112,15 @@ let subscriberRedis: Redis | null = null;
 export async function authenticateSocketToken(
   token?: string
 ): Promise<SocketUser> {
-  if (!token) {
+  const trimmed = typeof token === "string" ? token.trim() : "";
+  if (!trimmed) {
     throw new Error("Authentication required");
   }
 
-  const decoded = jwt.verify(token, env.JWT_SECRET, {
-    algorithms: ["HS256"],
-  }) as TokenPayload;
+  const decoded = verifyAccessToken(trimmed) as AccessTokenPayload;
+  if (!decoded || typeof decoded.userId !== "string" || !decoded.userId) {
+    throw new Error("Invalid or expired token");
+  }
 
   const user = await User.findById(decoded.userId)
     .select("_id role assignedWard isActive tokenVersion")
@@ -165,12 +151,16 @@ export async function authenticateSocketToken(
 
 export async function authenticateSocketHandshake(socket: {
   handshake: {
-    headers: { cookie?: string };
+    headers?: { cookie?: string };
     auth?: { token?: unknown };
   };
 }): Promise<SocketUser> {
-  const cookies = parseCookies(socket.handshake.headers.cookie);
-  return authenticateSocketToken(cookies.jr_token);
+  const rawToken = socket.handshake.auth?.token;
+  const token =
+    typeof rawToken === "string" && rawToken.trim().length > 0
+      ? rawToken.trim()
+      : undefined;
+  return authenticateSocketToken(token);
 }
 
 export function disconnectUserSockets(
@@ -211,8 +201,16 @@ export function disconnectUserSockets(
 export function initSocketServer(httpServer: HttpServer): SocketIOServer {
   const io = new SocketIOServer(httpServer, {
     cors: {
-      origin: env.FRONTEND_URL,
-      credentials: true,
+      origin: (origin, callback) => {
+        if (!origin || origin === env.FRONTEND_URL) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error("CORS origin not allowed"));
+      },
+      methods: ["GET", "POST"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+      credentials: false,
     },
   });
 

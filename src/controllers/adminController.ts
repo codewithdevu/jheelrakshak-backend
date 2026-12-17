@@ -1,6 +1,11 @@
 import { NextFunction, Request, Response } from "express";
 import mongoose from "mongoose";
 import { z } from "zod";
+import {
+  applySession,
+  runWithOptionalTransaction,
+  sessionOpts,
+} from "../config/db.js";
 import { env } from "../config/env.js";
 import { AuthenticatedRequest } from "../middleware/auth.js";
 import { AppError } from "../middleware/errorHandler.js";
@@ -12,6 +17,7 @@ import { withDistributedLock } from "../services/distributedLock.js";
 import { complaintEventBus } from "../services/eventEmitter.js";
 import { isValidWardGeometry } from "../services/wardLookupService.js";
 import { disconnectUserSockets } from "../sockets/socketServer.js";
+import { revokeAllUserRefreshSessions } from "../services/tokenService.js";
 import { formatComplaintForResponse } from "./complaintController.js";
 
 export async function withAssignmentLock<T>(
@@ -19,56 +25,6 @@ export async function withAssignmentLock<T>(
   lockKey = `lock:${env.BULLMQ_QUEUE_PREFIX}:ward-assignment`
 ): Promise<T> {
   return withDistributedLock({ key: lockKey }, fn);
-}
-
-function sessionOpts(session: mongoose.ClientSession | null) {
-  return session ? { session } : {};
-}
-
-function applySession<T>(query: T, session: mongoose.ClientSession | null): T {
-  if (
-    session &&
-    typeof (query as { session?: (s: mongoose.ClientSession) => T }).session ===
-      "function"
-  ) {
-    return (query as { session: (s: mongoose.ClientSession) => T }).session(
-      session
-    );
-  }
-  return query;
-}
-
-async function runWithOptionalTransaction<T>(
-  fn: (session: mongoose.ClientSession | null) => Promise<T>
-): Promise<T> {
-  if (mongoose.connection.readyState !== 1) {
-    return fn(null);
-  }
-
-  let session: mongoose.ClientSession | null = null;
-  try {
-    session = await mongoose.startSession();
-    let result!: T;
-    await session.withTransaction(async () => {
-      result = await fn(session);
-    });
-    return result;
-  } catch (err) {
-    const code = (err as { code?: number }).code;
-    const msg = err instanceof Error ? err.message : "";
-    const isStandaloneUnsupported =
-      code === 20 ||
-      msg.includes("Transaction numbers are only allowed on a replica set") ||
-      msg.includes("does not support retryable writes");
-    if (isStandaloneUnsupported) {
-      return fn(null);
-    }
-    throw err;
-  } finally {
-    if (session) {
-      await session.endSession().catch(() => {});
-    }
-  }
 }
 
 export async function getAdminAnalytics(
@@ -945,6 +901,10 @@ export async function updateOfficer(
     );
 
     if (parsed.isActive === false || officer.isActive === false) {
+      await revokeAllUserRefreshSessions(
+        officer._id.toString(),
+        "deactivated"
+      ).catch(() => {});
       disconnectUserSockets(officer._id.toString());
     }
 

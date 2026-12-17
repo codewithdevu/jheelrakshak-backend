@@ -1,7 +1,6 @@
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
-import cookieParser from "cookie-parser";
 import { env } from "./config/env.js";
 import { createSharedRateLimiter } from "./config/rateLimiter.js";
 import { createReadinessHandler } from "./config/readiness.js";
@@ -18,8 +17,16 @@ app.set("trust proxy", 1);
 app.use(helmet());
 app.use(
   cors({
-    origin: env.FRONTEND_URL,
-    credentials: true,
+    origin: (origin, callback) => {
+      if (origin && origin === env.FRONTEND_URL) {
+        callback(null, env.FRONTEND_URL);
+        return;
+      }
+      callback(null, false);
+    },
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: false,
   })
 );
 app.use(
@@ -32,7 +39,6 @@ app.use(
   })
 );
 app.use(express.json({ limit: "1mb" }));
-app.use(cookieParser());
 
 function parseHeaderOrigin(value: string | string[] | undefined): string | null {
   if (typeof value !== "string" || !value.trim()) {
@@ -53,7 +59,6 @@ export function validateCsrfRequest(
   req: {
     method: string;
     headers: { origin?: string | string[]; referer?: string | string[] };
-    cookies?: { jr_token?: string };
   },
   allowedFrontendUrl = env.FRONTEND_URL
 ): { allowed: boolean; message?: string } {
@@ -75,8 +80,7 @@ export function validateCsrfRequest(
     return { allowed: true };
   }
 
-  const hasAuthCookie = Boolean(req.cookies?.jr_token);
-  if (hasAuthCookie) {
+  if (req.headers.referer !== undefined) {
     const parsedRefererOrigin = parseHeaderOrigin(req.headers.referer);
     if (!parsedRefererOrigin || parsedRefererOrigin !== allowedOrigin) {
       return {
@@ -89,7 +93,7 @@ export function validateCsrfRequest(
   return { allowed: true };
 }
 
-// CSRF defense for cookie-authenticated state-changing requests
+// Origin / Referer verification for browser state-changing requests
 app.use((req, res, next) => {
   const result = validateCsrfRequest(req, env.FRONTEND_URL);
   if (!result.allowed) {

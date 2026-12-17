@@ -127,7 +127,6 @@ test("3. Non-HTTPS, localhost, and trailing-slash production FRONTEND_URL are re
       {
         method: "POST",
         headers: { origin: "https://jheelrakshak.vercel.app" },
-        cookies: { jr_token: "cookie" },
       },
       "https://jheelrakshak.vercel.app"
     ).allowed,
@@ -138,7 +137,6 @@ test("3. Non-HTTPS, localhost, and trailing-slash production FRONTEND_URL are re
       {
         method: "POST",
         headers: { origin: "http://jheelrakshak.vercel.app" },
-        cookies: { jr_token: "cookie" },
       },
       "https://jheelrakshak.vercel.app"
     ).allowed,

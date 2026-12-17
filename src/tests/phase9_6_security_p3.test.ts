@@ -42,8 +42,7 @@ test("2. REST authenticate rejects stale and missing tokenVersion with 401 and a
     // Valid current tokenVersion succeeds
     const validToken = signToken(userId.toString(), "citizen", 2);
     const validReq = {
-      cookies: { jr_token: validToken },
-      headers: {},
+      headers: { authorization: `Bearer ${validToken}` },
     } as unknown as AuthenticatedRequest;
     let validErr: unknown;
     await authenticate(validReq, {} as never, (err) => {
@@ -55,8 +54,7 @@ test("2. REST authenticate rejects stale and missing tokenVersion with 401 and a
     // Stale pre-reset tokenVersion (0 < 2) fails with 401
     const staleToken = signToken(userId.toString(), "citizen", 0);
     const staleReq = {
-      cookies: { jr_token: staleToken },
-      headers: {},
+      headers: { authorization: `Bearer ${staleToken}` },
     } as unknown as AuthenticatedRequest;
     let staleErr: { statusCode?: number; message?: string } | undefined;
     await authenticate(staleReq, {} as never, (err) => {
@@ -72,8 +70,7 @@ test("2. REST authenticate rejects stale and missing tokenVersion with 401 and a
       { algorithm: "HS256", expiresIn: "1h" }
     );
     const noVerReq = {
-      cookies: { jr_token: noVerToken },
-      headers: {},
+      headers: { authorization: `Bearer ${noVerToken}` },
     } as unknown as AuthenticatedRequest;
     let noVerErr: { statusCode?: number } | undefined;
     await authenticate(noVerReq, {} as never, (err) => {
@@ -127,9 +124,12 @@ test("3. Socket.IO authenticateSocketToken rejects stale and missing tokenVersio
   }
 });
 
+import { RefreshSession } from "../models/RefreshSession.js";
+
 test("4. Login embeds DB tokenVersion, and password change / officer deactivation increments tokenVersion", async () => {
   const origFindOne = User.findOne;
   const origFindOneAndUpdate = User.findOneAndUpdate;
+  const origRefreshCreate = RefreshSession.create;
   const userId = new mongoose.Types.ObjectId();
 
   try {
@@ -147,27 +147,34 @@ test("4. Login embeds DB tokenVersion, and password change / officer deactivatio
         comparePassword: async () => true,
       }),
     });
+    (RefreshSession.create as unknown) = async () => ({});
 
-    let issuedCookieToken = "";
+    let issuedAccessToken = "";
+    let issuedRefreshToken = "";
     await login(
       {
         body: { email: "versioned@example.com", password: "ValidPassword!1" },
       } as never,
       {
-        cookie: (_name: string, val: string) => {
-          issuedCookieToken = val;
-        },
-        status: () => ({ json: () => {} }),
+        status: () => ({
+          json: (payload: {
+            data?: { accessToken?: string; refreshToken?: string };
+          }) => {
+            issuedAccessToken = payload.data?.accessToken || "";
+            issuedRefreshToken = payload.data?.refreshToken || "";
+          },
+        }),
       } as never,
       (e) => {
         throw e;
       }
     );
 
-    const verified = jwt.verify(issuedCookieToken, env.JWT_SECRET, {
+    const verified = jwt.verify(issuedAccessToken, env.JWT_SECRET, {
       algorithms: ["HS256"],
     }) as jwt.JwtPayload;
     assert.equal(verified.tokenVersion, 4);
+    assert.ok(issuedRefreshToken.length > 20);
 
     // Existing User pre-save hook increments tokenVersion when password changes
     const doc = new User({
@@ -223,6 +230,7 @@ test("4. Login embeds DB tokenVersion, and password change / officer deactivatio
   } finally {
     User.findOne = origFindOne;
     User.findOneAndUpdate = origFindOneAndUpdate;
+    RefreshSession.create = origRefreshCreate;
   }
 });
 
@@ -683,9 +691,10 @@ import { ZodError, z } from "zod";
 import { register } from "../controllers/authController.js";
 import { AppError, errorHandler } from "../middleware/errorHandler.js";
 
-test("11. Normal citizen registration creates account, issues httpOnly jr_token, and returns 201", async () => {
+test("11. Normal citizen registration creates account, establishes refresh session, and returns Bearer tokens with 201", async () => {
   const origFindOne = User.findOne;
   const origCreate = User.create;
+  const origRefreshCreate = RefreshSession.create;
   const userId = new mongoose.Types.ObjectId();
 
   try {
@@ -703,11 +712,24 @@ test("11. Normal citizen registration creates account, issues httpOnly jr_token,
       tokenVersion: 0,
       createdAt: new Date("2026-12-14T00:00:00.000Z"),
     });
+    let storedHash = "";
+    (RefreshSession.create as unknown) = async (doc: { tokenHash: string }) => {
+      storedHash = doc.tokenHash;
+      return doc;
+    };
 
-    let setCookieName = "";
-    let setCookieOpts: { httpOnly?: boolean } | undefined;
+    let cookieCalled = false;
     let statusCode = 0;
-    let body: { success?: boolean; data?: { user?: { role?: string } } } | undefined;
+    let body:
+      | {
+          success?: boolean;
+          data?: {
+            user?: { role?: string };
+            accessToken?: string;
+            refreshToken?: string;
+          };
+        }
+      | undefined;
 
     await register(
       {
@@ -718,9 +740,8 @@ test("11. Normal citizen registration creates account, issues httpOnly jr_token,
         },
       } as never,
       {
-        cookie(name: string, _val: string, opts: { httpOnly?: boolean }) {
-          setCookieName = name;
-          setCookieOpts = opts;
+        cookie() {
+          cookieCalled = true;
         },
         status(code: number) {
           statusCode = code;
@@ -737,26 +758,35 @@ test("11. Normal citizen registration creates account, issues httpOnly jr_token,
     );
 
     assert.equal(statusCode, 201);
-    assert.equal(setCookieName, "jr_token");
-    assert.equal(setCookieOpts?.httpOnly, true);
+    assert.equal(cookieCalled, false);
     assert.equal(body?.success, true);
     assert.equal(body?.data?.user?.role, "citizen");
+    assert.ok(body?.data?.accessToken);
+    assert.ok(body?.data?.refreshToken);
+    assert.ok(storedHash.length === 64);
+    assert.notEqual(storedHash, body?.data?.refreshToken);
   } finally {
     User.findOne = origFindOne;
     User.create = origCreate;
+    RefreshSession.create = origRefreshCreate;
   }
 });
 
 test("12. Duplicate email registration mitigates enumeration and prevents duplicate account creation", async () => {
   const origFindOne = User.findOne;
   const origCreate = User.create;
+  const origRefreshCreate = RefreshSession.create;
 
   try {
     let createCalls = 0;
-    let cookieIssued = false;
+    let refreshCalls = 0;
     (User.findOne as unknown) = async () => ({ _id: new mongoose.Types.ObjectId() });
     (User.create as unknown) = async () => {
       createCalls++;
+      return {};
+    };
+    (RefreshSession.create as unknown) = async () => {
+      refreshCalls++;
       return {};
     };
 
@@ -769,18 +799,14 @@ test("12. Duplicate email registration mitigates enumeration and prevents duplic
           password: "StrongPassword!123",
         },
       } as never,
-      {
-        cookie() {
-          cookieIssued = true;
-        },
-      } as never,
+      {} as never,
       (e) => {
         dupErr = e as { statusCode?: number; message?: string };
       }
     );
 
     assert.equal(createCalls, 0);
-    assert.equal(cookieIssued, false);
+    assert.equal(refreshCalls, 0);
     assert.equal(dupErr?.statusCode, 400);
     assert.equal(
       dupErr?.message,
@@ -807,22 +833,19 @@ test("12. Duplicate email registration mitigates enumeration and prevents duplic
           password: "StrongPassword!123",
         },
       } as never,
-      {
-        cookie() {
-          cookieIssued = true;
-        },
-      } as never,
+      {} as never,
       (e) => {
         raceErr = e as { statusCode?: number; message?: string };
       }
     );
 
-    assert.equal(cookieIssued, false);
+    assert.equal(refreshCalls, 0);
     assert.equal(raceErr?.statusCode, dupErr?.statusCode);
     assert.equal(raceErr?.message, dupErr?.message);
   } finally {
     User.findOne = origFindOne;
     User.create = origCreate;
+    RefreshSession.create = origRefreshCreate;
   }
 });
 
@@ -901,7 +924,7 @@ test("13. errorHandler sanitizes Mongoose ValidationError and unhandled errors w
 import { authorize } from "../middleware/auth.js";
 import { authenticateSocketHandshake } from "../sockets/socketServer.js";
 
-test("14. REST authenticate accepts valid jr_token cookie and rejects missing, invalid, Bearer-only, and stale-tokenVersion requests", async () => {
+test("14. REST authenticate accepts valid Authorization Bearer token and rejects missing, invalid, cookie-only, and stale-tokenVersion requests", async () => {
   const origFindById = User.findById;
   const userId = new mongoose.Types.ObjectId();
 
@@ -918,10 +941,9 @@ test("14. REST authenticate accepts valid jr_token cookie and rejects missing, i
 
     const validToken = signToken(userId.toString(), "officer", 2);
 
-    // Valid HttpOnly jr_token cookie succeeds
+    // Valid Authorization: Bearer token succeeds
     const okReq = {
-      cookies: { jr_token: validToken },
-      headers: {},
+      headers: { authorization: `Bearer ${validToken}` },
     } as unknown as AuthenticatedRequest;
     let okErr: unknown;
     await authenticate(okReq, {} as never, (e) => {
@@ -930,10 +952,10 @@ test("14. REST authenticate accepts valid jr_token cookie and rejects missing, i
     assert.equal(okErr, undefined);
     assert.equal(okReq.user?.role, "officer");
 
-    // Missing cookie -> 401
+    // Missing Authorization header -> 401
     let missingErr: { statusCode?: number } | undefined;
     await authenticate(
-      { cookies: {}, headers: {} } as unknown as AuthenticatedRequest,
+      { headers: {} } as unknown as AuthenticatedRequest,
       {} as never,
       (e) => {
         missingErr = e as { statusCode?: number };
@@ -941,42 +963,40 @@ test("14. REST authenticate accepts valid jr_token cookie and rejects missing, i
     );
     assert.equal(missingErr?.statusCode, 401);
 
-    // Invalid cookie -> 401
-    let badCookieErr: { statusCode?: number } | undefined;
+    // Invalid Bearer token -> 401
+    let badBearerErr: { statusCode?: number } | undefined;
     await authenticate(
       {
-        cookies: { jr_token: "invalid.jwt.token" },
+        headers: { authorization: "Bearer invalid.jwt.token" },
+      } as unknown as AuthenticatedRequest,
+      {} as never,
+      (e) => {
+        badBearerErr = e as { statusCode?: number };
+      }
+    );
+    assert.equal(badBearerErr?.statusCode, 401);
+
+    // Cookie-only request (no Bearer header) -> 401
+    let cookieOnlyErr: { statusCode?: number; message?: string } | undefined;
+    await authenticate(
+      {
+        cookies: { jr_token: validToken },
         headers: {},
       } as unknown as AuthenticatedRequest,
       {} as never,
       (e) => {
-        badCookieErr = e as { statusCode?: number };
+        cookieOnlyErr = e as { statusCode?: number; message?: string };
       }
     );
-    assert.equal(badCookieErr?.statusCode, 401);
+    assert.equal(cookieOnlyErr?.statusCode, 401);
+    assert.equal(cookieOnlyErr?.message, "Authentication required");
 
-    // Bearer-only header (no cookie) -> 401
-    let bearerErr: { statusCode?: number; message?: string } | undefined;
-    await authenticate(
-      {
-        cookies: {},
-        headers: { authorization: `Bearer ${validToken}` },
-      } as unknown as AuthenticatedRequest,
-      {} as never,
-      (e) => {
-        bearerErr = e as { statusCode?: number; message?: string };
-      }
-    );
-    assert.equal(bearerErr?.statusCode, 401);
-    assert.equal(bearerErr?.message, "Authentication required");
-
-    // Stale tokenVersion in cookie -> 401
+    // Stale tokenVersion in Bearer token -> 401
     const staleToken = signToken(userId.toString(), "officer", 1);
     let staleErr: { statusCode?: number; message?: string } | undefined;
     await authenticate(
       {
-        cookies: { jr_token: staleToken },
-        headers: {},
+        headers: { authorization: `Bearer ${staleToken}` },
       } as unknown as AuthenticatedRequest,
       {} as never,
       (e) => {
@@ -990,7 +1010,7 @@ test("14. REST authenticate accepts valid jr_token cookie and rejects missing, i
   }
 });
 
-test("15. Socket.IO authenticateSocketHandshake enforces jr_token cookie, rejects handshake.auth.token-only, and enforces tokenVersion", async () => {
+test("15. Socket.IO authenticateSocketHandshake enforces handshake.auth.token, rejects cookie-only, and enforces tokenVersion", async () => {
   const origFindById = User.findById;
   const userId = new mongoose.Types.ObjectId();
 
@@ -1009,35 +1029,37 @@ test("15. Socket.IO authenticateSocketHandshake enforces jr_token cookie, reject
 
     const validToken = signToken(userId.toString(), "admin", 1);
 
-    // Valid cookie succeeds
+    // Valid handshake.auth.token succeeds
     const user = await authenticateSocketHandshake({
-      handshake: { headers: { cookie: `jr_token=${encodeURIComponent(validToken)}` } },
+      handshake: { headers: {}, auth: { token: validToken } },
     });
     assert.equal(user.id, userId.toString());
     assert.equal(user.role, "admin");
 
-    // handshake.auth.token-only (no cookie) rejected
+    // Cookie-only (no handshake.auth.token) rejected
     await assert.rejects(
       () =>
         authenticateSocketHandshake({
-          handshake: { headers: {}, auth: { token: validToken } },
+          handshake: {
+            headers: { cookie: `jr_token=${encodeURIComponent(validToken)}` },
+          },
         }),
       (err: Error) => err.message === "Authentication required"
     );
 
-    // Invalid cookie rejected
+    // Invalid auth.token rejected
     await assert.rejects(() =>
       authenticateSocketHandshake({
-        handshake: { headers: { cookie: "jr_token=tampered.token.here" } },
+        handshake: { headers: {}, auth: { token: "tampered.token.here" } },
       })
     );
 
-    // Stale tokenVersion in cookie rejected
+    // Stale tokenVersion in auth.token rejected
     const staleToken = signToken(userId.toString(), "admin", 0);
     await assert.rejects(
       () =>
         authenticateSocketHandshake({
-          handshake: { headers: { cookie: `jr_token=${encodeURIComponent(staleToken)}` } },
+          handshake: { headers: {}, auth: { token: staleToken } },
         }),
       (err: Error) => err.message === "Token has been revoked"
     );

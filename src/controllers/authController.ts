@@ -1,11 +1,15 @@
 import { NextFunction, Request, Response } from "express";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
 import { z } from "zod";
-import { env } from "../config/env.js";
 import { User } from "../models/User.js";
-import { AuthenticatedRequest } from "../middleware/auth.js";
+import {
+  AuthenticatedRequest,
+  extractBearerToken,
+  extractUserIdFromAccessTokenAllowExpired,
+  verifyBearerAccessToken,
+} from "../middleware/auth.js";
 import { AppError } from "../middleware/errorHandler.js";
+import { disconnectUserSockets } from "../sockets/socketServer.js";
 import {
   ACCOUNT_LOGIN_MAX_ATTEMPTS,
   ACCOUNT_LOGIN_WINDOW_MS,
@@ -14,6 +18,14 @@ import {
   recordFailedAccountLogin,
   resetAccountLoginThrottleForTests,
 } from "../services/loginThrottle.js";
+import {
+  createRefreshSession,
+  formatAuthUser,
+  revokeAllUserRefreshSessions,
+  revokeRefreshSession,
+  rotateRefreshSession,
+  signAccessToken,
+} from "../services/tokenService.js";
 
 export {
   ACCOUNT_LOGIN_MAX_ATTEMPTS,
@@ -38,26 +50,20 @@ const loginSchema = z.object({
   password: z.string().min(1, "Password is required"),
 });
 
+const refreshSchema = z.object({
+  refreshToken: z.string().trim().min(1, "Refresh token is required"),
+});
+
+const logoutSchema = z.object({
+  refreshToken: z.string().trim().min(1).optional(),
+});
+
 export function signToken(
   userId: string,
   role: string,
   tokenVersion = 0
 ): string {
-  return jwt.sign({ userId, role, tokenVersion }, env.JWT_SECRET, {
-    algorithm: "HS256",
-    expiresIn: env.JWT_EXPIRES_IN as jwt.SignOptions["expiresIn"],
-  });
-}
-
-function getCookieOptions() {
-  const isProd = env.NODE_ENV === "production";
-  return {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: (isProd ? "none" : "lax") as "none" | "lax",
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-    path: "/",
-  };
+  return signAccessToken(userId, role, tokenVersion);
 }
 
 const GENERIC_REGISTRATION_ERROR =
@@ -93,25 +99,24 @@ export async function register(
       throw createErr;
     }
 
-    const token = signToken(
+    const tokenVersion = user.tokenVersion ?? 0;
+    const accessToken = signAccessToken(
       user._id.toString(),
       user.role,
-      user.tokenVersion ?? 0
+      tokenVersion
     );
-    res.cookie("jr_token", token, getCookieOptions());
+    const { rawRefreshToken: refreshToken } = await createRefreshSession({
+      userId: user._id,
+      tokenVersion,
+    });
 
     res.status(201).json({
       success: true,
       message: "Registration successful",
       data: {
-        user: {
-          id: user._id.toString(),
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          assignedWard: user.assignedWard ?? null,
-          createdAt: user.createdAt,
-        },
+        user: formatAuthUser(user),
+        accessToken,
+        refreshToken,
       },
     });
   } catch (error) {
@@ -152,25 +157,24 @@ export async function login(
       throw new AppError("Account is deactivated. Contact administrator.", 403);
     }
 
-    const token = signToken(
+    const tokenVersion = user.tokenVersion ?? 0;
+    const accessToken = signAccessToken(
       user._id.toString(),
       user.role,
-      user.tokenVersion ?? 0
+      tokenVersion
     );
-    res.cookie("jr_token", token, getCookieOptions());
+    const { rawRefreshToken: refreshToken } = await createRefreshSession({
+      userId: user._id,
+      tokenVersion,
+    });
 
     res.status(200).json({
       success: true,
       message: "Login successful",
       data: {
-        user: {
-          id: user._id.toString(),
-          name: user.name,
-          email: user.email,
-          role: user.role,
-          assignedWard: user.assignedWard ?? null,
-          createdAt: user.createdAt,
-        },
+        user: formatAuthUser(user),
+        accessToken,
+        refreshToken,
       },
     });
   } catch (error) {
@@ -178,18 +182,97 @@ export async function login(
   }
 }
 
-export async function logout(_req: Request, res: Response): Promise<void> {
-  const isProd = env.NODE_ENV === "production";
-  res.clearCookie("jr_token", {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? "none" : "lax",
-    path: "/",
-  });
-  res.status(200).json({
-    success: true,
-    message: "Logged out successfully",
-  });
+export async function refresh(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const { refreshToken } = refreshSchema.parse(req.body ?? {});
+    const rotated = await rotateRefreshSession(refreshToken);
+
+    res.status(200).json({
+      success: true,
+      message: "Token refreshed successfully",
+      data: {
+        user: rotated.user,
+        accessToken: rotated.accessToken,
+        refreshToken: rotated.refreshToken,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function logout(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const parsedBody = logoutSchema.parse(req.body ?? {});
+    const bearerToken = extractBearerToken(req.headers?.authorization);
+
+    let verifiedUserId: string | undefined;
+    if (bearerToken) {
+      try {
+        const authUser = await verifyBearerAccessToken(bearerToken);
+        verifiedUserId = authUser.id;
+      } catch (err) {
+        // Allow logout when access token is expired if valid HS256 signature & refreshToken are provided
+        if (
+          parsedBody.refreshToken &&
+          err instanceof AppError &&
+          err.message === "Access token expired"
+        ) {
+          verifiedUserId = extractUserIdFromAccessTokenAllowExpired(bearerToken);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (parsedBody.refreshToken) {
+      await revokeRefreshSession(
+        parsedBody.refreshToken,
+        "logout",
+        verifiedUserId
+      );
+    } else if (!verifiedUserId) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Logged out successfully",
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
+export async function logoutAll(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!req.user) {
+      throw new AppError("Authentication required", 401);
+    }
+
+    await User.findByIdAndUpdate(req.user.id, { $inc: { tokenVersion: 1 } });
+    await revokeAllUserRefreshSessions(req.user.id, "logout_all");
+    disconnectUserSockets(req.user.id);
+
+    res.status(200).json({
+      success: true,
+      message: "Logged out from all sessions successfully",
+    });
+  } catch (error) {
+    next(error);
+  }
 }
 
 export async function getMe(

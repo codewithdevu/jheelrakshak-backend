@@ -1,5 +1,6 @@
 import mongoose, { Document, Model, Schema } from "mongoose";
 import bcrypt from "bcryptjs";
+import { RefreshSession } from "./RefreshSession.js";
 
 export type UserRole = "citizen" | "officer" | "admin";
 
@@ -69,6 +70,16 @@ userSchema.pre("save", async function () {
   this.password = await bcrypt.hash(this.password, salt);
   if (!this.isNew) {
     this.tokenVersion = (this.tokenVersion ?? 0) + 1;
+    this.$locals.passwordChanged = true;
+  }
+});
+
+userSchema.post("save", async function (doc) {
+  if (doc.$locals?.passwordChanged && mongoose.connection.readyState === 1) {
+    await RefreshSession.updateMany(
+      { userId: doc._id, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: "password_changed" } }
+    ).catch(() => {});
   }
 });
 
