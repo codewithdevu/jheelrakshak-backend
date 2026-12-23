@@ -12,7 +12,7 @@
     "seed:prod": "node dist/scripts/seedProduction.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts src/tests/phase10_demo_transparency.test.ts src/tests/task1c_admin_operations.test.ts src/tests/phase11_phase4_security_audit.test.ts src/tests/phase12_redis_hardening.test.ts src/tests/phase13_bearer_auth.test.ts"
+    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts src/tests/phase10_demo_transparency.test.ts src/tests/task1c_admin_operations.test.ts src/tests/phase11_phase4_security_audit.test.ts src/tests/phase12_redis_hardening.test.ts src/tests/phase13_bearer_auth.test.ts src/tests/phase15_google_and_reset_auth.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -28,12 +28,14 @@
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "express-rate-limit": "^8.7.6",
+    "google-auth-library": "^11.4.1",
     "helmet": "^9.0.0",
     "ioredis": "^6.1.1",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.4",
     "multer": "^2.5.0",
     "rate-limit-redis": "^6.0.2",
+    "resend": "^6.51.0",
     "socket.io": "^4.8.4",
     "zod": "^4.6.7"
   },
