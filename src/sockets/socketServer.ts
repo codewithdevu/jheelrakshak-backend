@@ -163,11 +163,22 @@ export async function authenticateSocketHandshake(socket: {
   return authenticateSocketToken(token);
 }
 
+let disconnectObserverForTests: ((userId: string) => void) | null = null;
+
+export function setDisconnectUserSocketsForTests(
+  observer: ((userId: string) => void) | null
+): void {
+  disconnectObserverForTests = observer;
+}
+
 export function disconnectUserSockets(
   userId: string,
   io: SocketIOServer | null = ioInstance,
   broadcast = io === ioInstance && io !== null
 ): number {
+  if (disconnectObserverForTests) {
+    disconnectObserverForTests(userId);
+  }
   if (broadcast) {
     try {
       const redis = getQueueRedisConnection();

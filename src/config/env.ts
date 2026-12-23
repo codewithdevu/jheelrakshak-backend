@@ -49,6 +49,15 @@ function buildEnvSchema(rawEnv: Record<string, string | undefined>) {
       CLOUDINARY_FOLDER: z.string().optional(),
       REDIS_URL: z.string().default("redis://localhost:6379"),
       BULLMQ_QUEUE_PREFIX: z.string().optional(),
+      GOOGLE_CLIENT_ID: z.string().optional(),
+      RESEND_API_KEY: z.string().optional(),
+      EMAIL_FROM: z.string().optional(),
+      PASSWORD_RESET_TOKEN_TTL_MINUTES: z.coerce
+        .number()
+        .int()
+        .min(5)
+        .max(60)
+        .default(15),
     })
     .superRefine((data, ctx) => {
       const redisCheck = validateRedisConnectionUrl(
@@ -204,6 +213,21 @@ function buildEnvSchema(rawEnv: Record<string, string | undefined>) {
             message: "Production BULLMQ_QUEUE_PREFIX cannot be 'jheelrakshak_test'",
           });
         }
+
+        const optionalProdFields = [
+          ["GOOGLE_CLIENT_ID", data.GOOGLE_CLIENT_ID],
+          ["RESEND_API_KEY", data.RESEND_API_KEY],
+          ["EMAIL_FROM", data.EMAIL_FROM],
+        ] as const;
+        for (const [key, val] of optionalProdFields) {
+          if (val !== undefined && val.trim() !== "" && containsSecretPlaceholder(val)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [key],
+              message: `${key} cannot contain placeholder values in production`,
+            });
+          }
+        }
       }
     });
 }
@@ -231,4 +255,6 @@ export const env = {
     parsed.data.JWT_REFRESH_EXPIRES_IN || parsed.data.JWT_EXPIRES_IN || "7d",
   CLOUDINARY_FOLDER: parsed.data.CLOUDINARY_FOLDER || "jheelrakshak/complaints",
   BULLMQ_QUEUE_PREFIX: parsed.data.BULLMQ_QUEUE_PREFIX || "bull",
+  PASSWORD_RESET_TOKEN_TTL_MINUTES:
+    parsed.data.PASSWORD_RESET_TOKEN_TTL_MINUTES ?? 15,
 };

@@ -3,11 +3,15 @@ import bcrypt from "bcryptjs";
 import { RefreshSession } from "./RefreshSession.js";
 
 export type UserRole = "citizen" | "officer" | "admin";
+export type AuthProvider = "local" | "google";
 
 export interface IUser extends Document {
   name: string;
   email: string;
-  password: string;
+  password?: string;
+  googleId?: string | null;
+  authProvider: AuthProvider;
+  emailVerified: boolean;
   role: UserRole;
   assignedWard?: mongoose.Types.ObjectId | null;
   isActive: boolean;
@@ -36,9 +40,31 @@ const userSchema = new Schema<IUser>(
     },
     password: {
       type: String,
-      required: [true, "Password is required"],
+      required: [
+        function (this: IUser) {
+          return this.authProvider !== "google";
+        },
+        "Password is required",
+      ],
       minlength: [8, "Password must be at least 8 characters"],
       select: false,
+    },
+    googleId: {
+      type: String,
+      default: undefined,
+      unique: true,
+      sparse: true,
+      trim: true,
+      select: false,
+    },
+    authProvider: {
+      type: String,
+      enum: ["local", "google"],
+      default: "local",
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
     },
     role: {
       type: String,
@@ -65,7 +91,7 @@ const userSchema = new Schema<IUser>(
 );
 
 userSchema.pre("save", async function () {
-  if (!this.isModified("password")) return;
+  if (!this.isModified("password") || !this.password) return;
   const salt = await bcrypt.genSalt(12);
   this.password = await bcrypt.hash(this.password, salt);
   if (!this.isNew) {
@@ -86,6 +112,9 @@ userSchema.post("save", async function (doc) {
 userSchema.methods.comparePassword = async function (
   candidatePassword: string
 ): Promise<boolean> {
+  if (!this.password || !candidatePassword) {
+    return false;
+  }
   return bcrypt.compare(candidatePassword, this.password);
 };
 
