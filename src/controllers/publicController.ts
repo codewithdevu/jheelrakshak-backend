@@ -26,6 +26,7 @@ export async function getPublicStats(
       if (c._id === "resolved") stats.resolved = c.count;
     }
 
+    res.set("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
     res.status(200).json({
       success: true,
       data: { stats },
@@ -106,6 +107,7 @@ export async function getPublicComplaints(
       return [{ ...c, location: sanitizedLocation }];
     });
 
+    res.set("Cache-Control", "public, max-age=15, stale-while-revalidate=30");
     res.status(200).json({
       success: true,
       data: { complaints },

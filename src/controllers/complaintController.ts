@@ -48,44 +48,50 @@ export async function formatComplaintsForResponse(
   >();
   const officerMetaById = new Map<string, { name: string; email: string }>();
   if (mongoose.connection.readyState === 1) {
-    if (wardIdSet.size > 0) {
-      try {
-        const wards = await Ward.find({ _id: { $in: Array.from(wardIdSet) } })
-          .select("_id name code isDemo")
-          .lean();
-        if (Array.isArray(wards)) {
-          for (const w of wards) {
-            wardMetaById.set(w._id.toString(), {
-              name: w.name,
-              code: w.code,
-              isDemo: w.isDemo === true,
-            });
-          }
-        }
-      } catch {
-        // Optional metadata enrichment in unit tests without mocked Ward queries
-      }
-    }
+    const fetchWards =
+      wardIdSet.size > 0
+        ? Ward.find({ _id: { $in: Array.from(wardIdSet) } })
+            .select("_id name code isDemo")
+            .lean()
+            .then((wards) => {
+              if (Array.isArray(wards)) {
+                for (const w of wards) {
+                  wardMetaById.set(w._id.toString(), {
+                    name: w.name,
+                    code: w.code,
+                    isDemo: w.isDemo === true,
+                  });
+                }
+              }
+            })
+            .catch(() => {
+              // Optional metadata enrichment in unit tests without mocked Ward queries
+            })
+        : Promise.resolve();
 
-    if (officerIdSet.size > 0) {
-      try {
-        const officers = await User.find({
-          _id: { $in: Array.from(officerIdSet) },
-        })
-          .select("_id name email")
-          .lean();
-        if (Array.isArray(officers)) {
-          for (const o of officers) {
-            officerMetaById.set(o._id.toString(), {
-              name: o.name,
-              email: o.email,
-            });
-          }
-        }
-      } catch {
-        // Optional metadata enrichment in unit tests without mocked User queries
-      }
-    }
+    const fetchOfficers =
+      officerIdSet.size > 0
+        ? User.find({
+            _id: { $in: Array.from(officerIdSet) },
+          })
+            .select("_id name email")
+            .lean()
+            .then((officers) => {
+              if (Array.isArray(officers)) {
+                for (const o of officers) {
+                  officerMetaById.set(o._id.toString(), {
+                    name: o.name,
+                    email: o.email,
+                  });
+                }
+              }
+            })
+            .catch(() => {
+              // Optional metadata enrichment in unit tests without mocked User queries
+            })
+        : Promise.resolve();
+
+    await Promise.all([fetchWards, fetchOfficers]);
   }
 
   return plains.map((p) => {

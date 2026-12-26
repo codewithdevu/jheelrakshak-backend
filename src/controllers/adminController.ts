@@ -115,6 +115,13 @@ export async function getAdminAnalytics(
       ]),
       Complaint.aggregate<{ _id: string; count: number }>([
         {
+          $match: {
+            createdAt: {
+              $gte: new Date(Date.now() - 14 * 24 * 60 * 60 * 1000),
+            },
+          },
+        },
+        {
           $group: {
             _id: {
               $dateToString: { format: "%Y-%m-%d", date: "$createdAt" },

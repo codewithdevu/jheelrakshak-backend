@@ -229,7 +229,9 @@ test("1. Bearer token extraction and verification enforce strict Header-only, ex
       tokenVersion: 1,
     };
     (User.findById as unknown) = () => ({
-      select: async () => mockUser,
+      select: () => ({
+        lean: async () => mockUser,
+      }),
     });
 
     // Short-lived default token (15m = 900s)

@@ -31,6 +31,8 @@ export function isTransactionUnsupportedError(err: unknown): boolean {
   );
 }
 
+let transactionsUnsupportedCache: boolean | null = null;
+
 /**
  * Runs an operation inside a MongoDB ACID transaction on replica sets and falls
  * back to session-less execution when connected to standalone MongoDB.
@@ -50,6 +52,11 @@ export async function runWithOptionalTransaction<T>(
     return fn(null);
   }
 
+  // Only bypass session overhead when using default mongoose connection and standalone was already detected
+  if (!deps.startSession && transactionsUnsupportedCache === true) {
+    return fn(null);
+  }
+
   let session: mongoose.ClientSession | null = null;
   try {
     session = (await (deps.startSession
@@ -59,9 +66,15 @@ export async function runWithOptionalTransaction<T>(
     await session.withTransaction(async () => {
       result = await fn(session);
     });
+    if (!deps.startSession) {
+      transactionsUnsupportedCache = false;
+    }
     return result;
   } catch (err) {
     if (isTransactionUnsupportedError(err)) {
+      if (!deps.startSession) {
+        transactionsUnsupportedCache = true;
+      }
       return fn(null);
     }
     throw err;
@@ -74,7 +87,16 @@ export async function runWithOptionalTransaction<T>(
 
 export async function connectDB(): Promise<void> {
   try {
-    await mongoose.connect(env.MONGODB_URI);
+    transactionsUnsupportedCache = null;
+    await mongoose.connect(env.MONGODB_URI, {
+      maxPoolSize: 10,
+      minPoolSize: 1,
+      maxIdleTimeMS: 30_000,
+      serverSelectionTimeoutMS: 5_000,
+      connectTimeoutMS: 10_000,
+      socketTimeoutMS: 45_000,
+      autoIndex: env.NODE_ENV !== "production",
+    });
     console.log("MongoDB connected successfully");
   } catch (error) {
     console.error("MongoDB connection error:", error);

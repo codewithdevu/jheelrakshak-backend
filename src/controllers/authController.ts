@@ -174,14 +174,18 @@ export async function login(
   try {
     const data = loginSchema.parse(req.body);
 
-    if (await isAccountLoginThrottled(data.email)) {
+    const [isThrottled, user] = await Promise.all([
+      isAccountLoginThrottled(data.email),
+      User.findOne({ email: data.email }).select("+password"),
+    ]);
+
+    if (isThrottled) {
       throw new AppError(
         "Too many failed login attempts for this account. Please try again later.",
         429
       );
     }
 
-    const user = await User.findOne({ email: data.email }).select("+password");
     if (!user) {
       await recordFailedAccountLogin(data.email);
       throw new AppError("Invalid email or password", 401);
@@ -193,9 +197,8 @@ export async function login(
       throw new AppError("Invalid email or password", 401);
     }
 
-    await clearAccountLoginAttempts(data.email);
-
     if (user.isActive === false) {
+      await clearAccountLoginAttempts(data.email);
       throw new AppError("Account is deactivated. Contact administrator.", 403);
     }
 
@@ -205,10 +208,13 @@ export async function login(
       user.role,
       tokenVersion
     );
-    const { rawRefreshToken: refreshToken } = await createRefreshSession({
-      userId: user._id,
-      tokenVersion,
-    });
+    const [, { rawRefreshToken: refreshToken }] = await Promise.all([
+      clearAccountLoginAttempts(data.email),
+      createRefreshSession({
+        userId: user._id,
+        tokenVersion,
+      }),
+    ]);
 
     res.status(200).json({
       success: true,
@@ -604,8 +610,10 @@ export async function logoutAll(
       throw new AppError("Authentication required", 401);
     }
 
-    await User.findByIdAndUpdate(req.user.id, { $inc: { tokenVersion: 1 } });
-    await revokeAllUserRefreshSessions(req.user.id, "logout_all");
+    await Promise.all([
+      User.findByIdAndUpdate(req.user.id, { $inc: { tokenVersion: 1 } }),
+      revokeAllUserRefreshSessions(req.user.id, "logout_all"),
+    ]);
     disconnectUserSockets(req.user.id);
 
     res.status(200).json({
@@ -627,7 +635,7 @@ export async function getMe(
       throw new AppError("Authentication required", 401);
     }
 
-    const user = await User.findById(req.user.id).select("-password");
+    const user = await User.findById(req.user.id).select("-password").lean();
     if (!user) {
       throw new AppError("User not found", 404);
     }

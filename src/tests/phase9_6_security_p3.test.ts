@@ -30,12 +30,14 @@ test("2. REST authenticate rejects stale and missing tokenVersion with 401 and a
 
   try {
     (User.findById as unknown) = () => ({
-      select: async () => ({
-        _id: userId,
-        role: "citizen",
-        assignedWard: null,
-        isActive: true,
-        tokenVersion: 2,
+      select: () => ({
+        lean: async () => ({
+          _id: userId,
+          role: "citizen",
+          assignedWard: null,
+          isActive: true,
+          tokenVersion: 2,
+        }),
       }),
     });
 
@@ -537,6 +539,7 @@ test("8. getPublicComplaints rounds coordinates to 3 decimals without mutating s
     await getPublicComplaints(
       { query: {} } as never,
       {
+        set() {},
         status(code: number) {
           statusCode = code;
           return {
@@ -617,6 +620,7 @@ test("9. getPublicComplaints and sanitizePublicLocation handle missing, null, an
     await getPublicComplaints(
       { query: {} } as never,
       {
+        set() {},
         status(code: number) {
           statusCode = code;
           return {
@@ -930,12 +934,14 @@ test("14. REST authenticate accepts valid Authorization Bearer token and rejects
 
   try {
     (User.findById as unknown) = () => ({
-      select: async () => ({
-        _id: userId,
-        role: "officer",
-        assignedWard: null,
-        isActive: true,
-        tokenVersion: 2,
+      select: () => ({
+        lean: async () => ({
+          _id: userId,
+          role: "officer",
+          assignedWard: null,
+          isActive: true,
+          tokenVersion: 2,
+        }),
       }),
     });
 

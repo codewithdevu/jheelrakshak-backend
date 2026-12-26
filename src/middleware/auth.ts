@@ -48,9 +48,9 @@ export async function verifyBearerAccessToken(token: string): Promise<{
     throw new AppError("Invalid or expired token", 401);
   }
 
-  const user = await User.findById(decoded.userId).select(
-    "_id role assignedWard isActive tokenVersion"
-  );
+  const user = await User.findById(decoded.userId)
+    .select("_id role assignedWard isActive tokenVersion")
+    .lean();
 
   if (!user) {
     throw new AppError("User no longer exists", 401);
