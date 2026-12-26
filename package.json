@@ -11,9 +11,10 @@
     "start:worker": "node dist/worker.js",
     "seed:prod": "node dist/scripts/seedProduction.js",
     "seed:admin-only": "node dist/scripts/seedAdminOnly.js",
+    "import:wards": "node dist/scripts/importWards.js",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
-    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts src/tests/phase10_demo_transparency.test.ts src/tests/task1c_admin_operations.test.ts src/tests/task1d_admin_visibility.test.ts src/tests/phase11_phase4_security_audit.test.ts src/tests/phase12_redis_hardening.test.ts src/tests/phase13_bearer_auth.test.ts src/tests/phase14_admin_only_seed.test.ts src/tests/phase15_google_and_reset_auth.test.ts"
+    "test": "tsx --test src/tests/phase4.test.ts src/tests/phase5.test.ts src/tests/phase6.test.ts src/tests/phase7.test.ts src/tests/phase8_env.test.ts src/tests/phase8_fixes.test.ts src/tests/phase9_6_security_p1.test.ts src/tests/phase9_6_security_p2.test.ts src/tests/phase9_6_security_p3.test.ts src/tests/phase10_step1_worker.test.ts src/tests/phase10_step2_seed.test.ts src/tests/phase10_step3_readiness.test.ts src/tests/phase10_step4_scaling.test.ts src/tests/phase10_demo_transparency.test.ts src/tests/task1c_admin_operations.test.ts src/tests/task1d_admin_visibility.test.ts src/tests/phase11_phase4_security_audit.test.ts src/tests/phase12_redis_hardening.test.ts src/tests/phase13_bearer_auth.test.ts src/tests/phase14_admin_only_seed.test.ts src/tests/phase15_google_and_reset_auth.test.ts src/tests/phase16_ward_import.test.ts"
   },
   "keywords": [],
   "author": "",
