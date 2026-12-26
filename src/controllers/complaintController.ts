@@ -398,22 +398,43 @@ export async function getManualReviewComplaints(
   next: NextFunction
 ): Promise<void> {
   try {
-    const complaints = await Complaint.find({
-      status: { $ne: "resolved" },
-      $or: [
-        { assignmentStatus: "manual_review" },
-        { requiresManualAssignment: true },
-      ],
-    })
-      .sort({ createdAt: -1 })
-      .limit(100)
-      .lean();
+    const [complaints, awaitingProcessingCount, failedProcessingCount] =
+      await Promise.all([
+        Complaint.find({
+          status: { $ne: "resolved" },
+          $or: [
+            { assignmentStatus: "manual_review" },
+            { requiresManualAssignment: true },
+          ],
+        })
+          .sort({ createdAt: -1, _id: -1 })
+          .limit(100)
+          .lean(),
+        Complaint.countDocuments({
+          status: { $ne: "resolved" },
+          assignmentStatus: "unassigned",
+          requiresManualAssignment: false,
+          processingStatus: { $in: ["queued", "processing"] },
+        }),
+        Complaint.countDocuments({
+          status: { $ne: "resolved" },
+          assignmentStatus: "unassigned",
+          requiresManualAssignment: false,
+          processingStatus: "failed",
+        }),
+      ]);
 
     const formattedComplaints = await formatComplaintsForResponse(complaints);
 
     res.status(200).json({
       success: true,
-      data: { complaints: formattedComplaints },
+      data: {
+        complaints: formattedComplaints,
+        meta: {
+          awaitingProcessingCount,
+          failedProcessingCount,
+        },
+      },
     });
   } catch (error) {
     next(error);

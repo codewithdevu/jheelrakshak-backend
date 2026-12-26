@@ -18,7 +18,11 @@ import { complaintEventBus } from "../services/eventEmitter.js";
 import { isValidWardGeometry } from "../services/wardLookupService.js";
 import { disconnectUserSockets } from "../sockets/socketServer.js";
 import { revokeAllUserRefreshSessions } from "../services/tokenService.js";
-import { formatComplaintForResponse } from "./complaintController.js";
+import {
+  COMPLAINT_CATEGORIES,
+  formatComplaintForResponse,
+  formatComplaintsForResponse,
+} from "./complaintController.js";
 
 export async function withAssignmentLock<T>(
   fn: () => Promise<T>,
@@ -44,6 +48,7 @@ export async function getAdminAnalytics(
       officerPerf,
       hotspots,
       recentComplaints,
+      processingCounts,
     ] = await Promise.all([
       Complaint.aggregate<{ _id: string; count: number }>([
         { $group: { _id: "$status", count: { $sum: 1 } } },
@@ -193,10 +198,15 @@ export async function getAdminAnalytics(
         { $limit: 10 },
       ]),
       Complaint.find()
-        .select("complaintId category status priority createdAt assignmentStatus")
-        .sort({ createdAt: -1 })
+        .select(
+          "complaintId category status priority createdAt assignmentStatus processingStatus requiresManualAssignment"
+        )
+        .sort({ createdAt: -1, _id: -1 })
         .limit(10)
         .lean(),
+      Complaint.aggregate<{ _id: string; count: number }>([
+        { $group: { _id: "$processingStatus", count: { $sum: 1 } } },
+      ]),
     ]);
 
     const summary = {
@@ -206,10 +216,19 @@ export async function getAdminAnalytics(
       resolved: 0,
       manualReview: manualReviewCount,
       demoFallback: demoFallbackCount,
+      queued: 0,
+      processing: 0,
+      failed: 0,
       highPriority: 0,
       resolutionRate: 0,
       avgResolutionHours: 0,
     };
+
+    for (const ps of processingCounts) {
+      if (ps._id === "queued") summary.queued = ps.count;
+      if (ps._id === "processing") summary.processing = ps.count;
+      if (ps._id === "failed") summary.failed = ps.count;
+    }
 
     for (const s of statusCounts) {
       summary.total += s.count;
@@ -253,6 +272,133 @@ export async function getAdminAnalytics(
   }
 }
 
+export async function listAdminComplaints(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const rawPage = Number(req.query.page);
+    const rawLimit = Number(req.query.limit);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
+    const limit =
+      Number.isFinite(rawLimit) && rawLimit >= 1
+        ? Math.min(100, Math.floor(rawLimit))
+        : 20;
+    const skip = (page - 1) * limit;
+
+    const filter: Record<string, unknown> = {};
+
+    if (
+      typeof req.query.status === "string" &&
+      ["pending", "in_progress", "resolved"].includes(req.query.status)
+    ) {
+      filter.status = req.query.status;
+    }
+
+    if (
+      typeof req.query.processingStatus === "string" &&
+      ["queued", "processing", "completed", "failed"].includes(
+        req.query.processingStatus
+      )
+    ) {
+      filter.processingStatus = req.query.processingStatus;
+    }
+
+    if (
+      typeof req.query.assignmentStatus === "string" &&
+      ["unassigned", "assigned", "manual_review"].includes(
+        req.query.assignmentStatus
+      )
+    ) {
+      filter.assignmentStatus = req.query.assignmentStatus;
+    }
+
+    if (
+      typeof req.query.priority === "string" &&
+      ["low", "medium", "high", "critical"].includes(req.query.priority)
+    ) {
+      filter.priority = req.query.priority;
+    }
+
+    if (
+      typeof req.query.category === "string" &&
+      (COMPLAINT_CATEGORIES as readonly string[]).includes(req.query.category)
+    ) {
+      filter.category = req.query.category;
+    }
+
+    if (typeof req.query.search === "string" && req.query.search.trim()) {
+      const escaped = req.query.search
+        .trim()
+        .slice(0, 100)
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filter.$or = [
+        { complaintId: { $regex: escaped, $options: "i" } },
+        { category: { $regex: escaped, $options: "i" } },
+      ];
+    }
+
+    const [complaints, total, processingAgg, assignmentAgg] = await Promise.all([
+      Complaint.find(filter)
+        .sort({ createdAt: -1, _id: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      Complaint.countDocuments(filter),
+      Complaint.aggregate<{ _id: string; count: number }>([
+        { $group: { _id: "$processingStatus", count: { $sum: 1 } } },
+      ]),
+      Complaint.aggregate<{ _id: string; count: number }>([
+        { $group: { _id: "$assignmentStatus", count: { $sum: 1 } } },
+      ]),
+    ]);
+
+    const summary = {
+      total: 0,
+      queued: 0,
+      processing: 0,
+      completed: 0,
+      failed: 0,
+      unassigned: 0,
+      manualReview: 0,
+      assigned: 0,
+    };
+
+    for (const p of processingAgg) {
+      summary.total += p.count;
+      if (p._id === "queued") summary.queued = p.count;
+      if (p._id === "processing") summary.processing = p.count;
+      if (p._id === "completed") summary.completed = p.count;
+      if (p._id === "failed") summary.failed = p.count;
+    }
+
+    for (const a of assignmentAgg) {
+      if (a._id === "unassigned") summary.unassigned = a.count;
+      if (a._id === "manual_review") summary.manualReview = a.count;
+      if (a._id === "assigned") summary.assigned = a.count;
+    }
+
+    const formattedComplaints = await formatComplaintsForResponse(complaints);
+
+    res.status(200).json({
+      success: true,
+      data: {
+        complaints: formattedComplaints,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: Math.max(1, Math.ceil(total / limit)),
+        },
+        summary,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+}
+
 export async function listWards(
   _req: Request,
   res: Response,
@@ -264,9 +410,21 @@ export async function listWards(
       .sort({ name: 1 })
       .lean();
 
+    const activeCount = wards.filter((w) => w.isActive !== false).length;
+    const inactiveCount = wards.length - activeCount;
+
     res.status(200).json({
       success: true,
-      data: { wards },
+      data: {
+        wards,
+        meta: {
+          total: wards.length,
+          activeCount,
+          inactiveCount,
+          isEmpty: wards.length === 0,
+          databaseChecked: true,
+        },
+      },
     });
   } catch (error) {
     next(error);

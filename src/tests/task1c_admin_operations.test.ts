@@ -299,6 +299,7 @@ function patchStores(stores: ReturnType<typeof makeManualReviewFixtures>) {
   const origComplaintFindOneAndUpdate = Complaint.findOneAndUpdate;
   const origComplaintUpdateMany = Complaint.updateMany;
   const origComplaintFind = Complaint.find;
+  const origComplaintCountDocuments = Complaint.countDocuments;
   const origNotificationFindOneAndUpdate = Notification.findOneAndUpdate;
 
   (Ward.findById as unknown) = (id: string) => ({
@@ -504,6 +505,8 @@ function patchStores(stores: ReturnType<typeof makeManualReviewFixtures>) {
     }),
   });
 
+  (Complaint.countDocuments as unknown) = async () => 0;
+
   (Notification.findOneAndUpdate as unknown) = async (
     filter: {
       recipientId: mongoose.Types.ObjectId | string;
@@ -551,6 +554,7 @@ function patchStores(stores: ReturnType<typeof makeManualReviewFixtures>) {
     Complaint.findOneAndUpdate = origComplaintFindOneAndUpdate;
     Complaint.updateMany = origComplaintUpdateMany;
     Complaint.find = origComplaintFind;
+    Complaint.countDocuments = origComplaintCountDocuments;
     Notification.findOneAndUpdate = origNotificationFindOneAndUpdate;
   };
 }
