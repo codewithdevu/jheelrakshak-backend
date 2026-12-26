@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import mongoose from "mongoose";
+import { v2 as cloudinary } from "cloudinary";
 import { env } from "../config/env.js";
 import { closeRedisConnections } from "../config/redis.js";
 import { createWard } from "../controllers/adminController.js";
+import {
+  resolveComplaint,
+  updateComplaintStatus,
+} from "../controllers/complaintController.js";
 import { Ward } from "../models/Ward.js";
 import { complaintEventBus } from "../services/eventEmitter.js";
 import {
@@ -320,6 +325,199 @@ test("5. processComplaintJob preserves Jaipur coordinates and routes to outside_
     );
   } finally {
     for (const r of restores) r();
+  }
+});
+
+test("6. updateComplaintStatus and resolveComplaint upsert distinct notifications with independent timestamps", async () => {
+  const officerId = new mongoose.Types.ObjectId();
+  const citizenId = new mongoose.Types.ObjectId();
+  const wardId = new mongoose.Types.ObjectId();
+  const mongoId = new mongoose.Types.ObjectId();
+
+  const storedNotifs: Array<{
+    key: string;
+    filter: Record<string, unknown>;
+    doc: Record<string, unknown>;
+  }> = [];
+
+  const mockComplaint = {
+    _id: mongoId,
+    complaintId: "JR-20261226-NOTIF1",
+    citizenId,
+    wardId,
+    assignedOfficer: officerId,
+    assignmentStatus: "assigned",
+    category: "Garbage Dumping",
+    status: "pending" as "pending" | "in_progress" | "resolved",
+    priority: "medium",
+    location: { type: "Point", coordinates: [73.673, 24.6] },
+    statusHistory: [] as Array<Record<string, unknown>>,
+    processingHistory: [] as Array<Record<string, unknown>>,
+    save: async () => {},
+    toObject() {
+      return { ...this };
+    },
+  };
+
+  const validPng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+    0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
+    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]);
+
+  const origCloudName = env.CLOUDINARY_CLOUD_NAME;
+  const origCloudKey = env.CLOUDINARY_API_KEY;
+  const origCloudSecret = env.CLOUDINARY_API_SECRET;
+  const origCloudFolder = env.CLOUDINARY_FOLDER;
+  Object.defineProperty(env, "CLOUDINARY_CLOUD_NAME", { value: "demo", writable: true, configurable: true });
+  Object.defineProperty(env, "CLOUDINARY_API_KEY", { value: "key", writable: true, configurable: true });
+  Object.defineProperty(env, "CLOUDINARY_API_SECRET", { value: "secret", writable: true, configurable: true });
+  Object.defineProperty(env, "CLOUDINARY_FOLDER", { value: "jheelrakshak/test", writable: true, configurable: true });
+
+  const restores = [
+    stubMethod(
+      Complaint,
+      "findById",
+      (async () => mockComplaint) as unknown as typeof Complaint.findById
+    ),
+    stubMethod(
+      Complaint,
+      "findOneAndUpdate",
+      (async () => {
+        mockComplaint.status = "resolved";
+        return mockComplaint;
+      }) as unknown as typeof Complaint.findOneAndUpdate
+    ),
+    stubMethod(
+      Ward,
+      "find",
+      (() => ({
+        select: () => ({ lean: async () => [] }),
+      })) as unknown as typeof Ward.find
+    ),
+    stubMethod(
+      User,
+      "find",
+      (() => ({
+        select: () => ({ lean: async () => [] }),
+      })) as unknown as typeof User.find
+    ),
+    stubMethod(
+      cloudinary.uploader,
+      "upload_stream",
+      ((
+        _opts: unknown,
+        cb: (err: unknown, result?: { secure_url: string; public_id: string }) => void
+      ) => ({
+        end: () =>
+          cb(null, {
+            secure_url: "https://res.cloudinary.com/demo/image/upload/after.png",
+            public_id: "jheelrakshak/test/resolutions/after",
+          }),
+      })) as unknown as typeof cloudinary.uploader.upload_stream
+    ),
+    stubMethod(
+      Notification,
+      "findOneAndUpdate",
+      (async (
+        filter: Record<string, unknown>,
+        update: { $set?: Record<string, unknown> }
+      ) => {
+        const key = `${String(filter.recipientId)}|${String(filter.complaintId)}|${String(filter.type)}|${String(filter.title)}`;
+        const existing = storedNotifs.find((n) => n.key === key);
+        const now = new Date();
+        if (existing) {
+          existing.doc = { ...existing.doc, ...update.$set, updatedAt: now };
+          return existing.doc;
+        }
+        const doc = {
+          ...filter,
+          ...update.$set,
+          createdAt: now,
+          updatedAt: now,
+        };
+        storedNotifs.push({ key, filter, doc });
+        return doc;
+      }) as unknown as typeof Notification.findOneAndUpdate
+    ),
+    stubMethod(
+      complaintEventBus,
+      "emitComplaintEvent",
+      (() => {}) as typeof complaintEventBus.emitComplaintEvent
+    ),
+  ];
+
+  const makeRes = () => ({
+    statusCode: 200,
+    body: null as unknown,
+    status(code: number) {
+      this.statusCode = code;
+      return this;
+    },
+    json(payload: unknown) {
+      this.body = payload;
+      return this;
+    },
+  });
+
+  try {
+    let err1: unknown = null;
+    await updateComplaintStatus(
+      {
+        params: { id: mongoId.toString() },
+        user: {
+          id: officerId.toString(),
+          role: "officer",
+          assignedWard: wardId.toString(),
+        },
+        body: { status: "in_progress" },
+      } as unknown as Parameters<typeof updateComplaintStatus>[0],
+      makeRes() as unknown as Parameters<typeof updateComplaintStatus>[1],
+      (err?: unknown) => {
+        err1 = err ?? null;
+      }
+    );
+    assert.equal(err1, null);
+
+    await new Promise((r) => setTimeout(r, 15));
+
+    let err2: unknown = null;
+    await resolveComplaint(
+      {
+        params: { id: mongoId.toString() },
+        user: {
+          id: officerId.toString(),
+          role: "officer",
+          assignedWard: wardId.toString(),
+        },
+        body: { resolutionNotes: "Garbage cleared from the Fateh Sagar shoreline and area inspected." },
+        file: { buffer: validPng, mimetype: "image/png" },
+      } as unknown as Parameters<typeof resolveComplaint>[0],
+      makeRes() as unknown as Parameters<typeof resolveComplaint>[1],
+      (err?: unknown) => {
+        err2 = err ?? null;
+      }
+    );
+    assert.equal(err2, null);
+
+    assert.equal(storedNotifs.length, 2);
+    assert.equal(storedNotifs[0].filter.title, "Complaint In Progress");
+    assert.equal(storedNotifs[1].filter.title, "Complaint Resolved");
+    const inProgressCreated = (storedNotifs[0].doc.createdAt as Date).getTime();
+    const resolvedCreated = (storedNotifs[1].doc.createdAt as Date).getTime();
+    assert.ok(
+      resolvedCreated > inProgressCreated,
+      "Expected Resolved notification createdAt to be later than In Progress"
+    );
+  } finally {
+    for (const r of restores) r();
+    Object.defineProperty(env, "CLOUDINARY_CLOUD_NAME", { value: origCloudName, writable: true, configurable: true });
+    Object.defineProperty(env, "CLOUDINARY_API_KEY", { value: origCloudKey, writable: true, configurable: true });
+    Object.defineProperty(env, "CLOUDINARY_API_SECRET", { value: origCloudSecret, writable: true, configurable: true });
+    Object.defineProperty(env, "CLOUDINARY_FOLDER", { value: origCloudFolder, writable: true, configurable: true });
   }
 });
 

@@ -562,6 +562,7 @@ export async function updateComplaintStatus(
       );
     }
 
+    const now = new Date();
     const previousStatus = complaint.status;
     complaint.status = parsed.status;
     complaint.statusHistory.push({
@@ -570,7 +571,7 @@ export async function updateComplaintStatus(
       updatedBy: new mongoose.Types.ObjectId(req.user.id),
       updatedByRole: req.user.role,
       note: parsed.note || "Officer started working on the complaint",
-      timestamp: new Date(),
+      timestamp: now,
     });
     await complaint.save();
 
@@ -579,10 +580,10 @@ export async function updateComplaintStatus(
         recipientId: complaint.citizenId,
         complaintId: complaint._id,
         type: "status_updated",
+        title: "Complaint In Progress",
       },
       {
         $set: {
-          title: "Complaint In Progress",
           message: `Your complaint ${complaint.complaintId} is now in progress.`,
           isRead: false,
         },
@@ -596,7 +597,7 @@ export async function updateComplaintStatus(
       citizenId: complaint.citizenId.toString(),
       assignedOfficer: complaint.assignedOfficer?.toString() ?? req.user.id,
       status: complaint.status,
-      timestamp: new Date().toISOString(),
+      timestamp: now.toISOString(),
     });
 
     const formattedComplaint = await formatComplaintForResponse(complaint);
@@ -726,10 +727,10 @@ export async function resolveComplaint(
         recipientId: complaint.citizenId,
         complaintId: complaint._id,
         type: "status_updated",
+        title: "Complaint Resolved",
       },
       {
         $set: {
-          title: "Complaint Resolved",
           message: `Your complaint ${complaint.complaintId} has been resolved with cleanup evidence.`,
           isRead: false,
         },
