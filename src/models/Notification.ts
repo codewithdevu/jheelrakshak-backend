@@ -63,6 +63,7 @@ const notificationSchema = new Schema<INotification>(
   }
 );
 
+notificationSchema.index({ recipientId: 1, createdAt: -1 });
 notificationSchema.index({ recipientId: 1, isRead: 1, createdAt: -1 });
 notificationSchema.index({ recipientId: 1, complaintId: 1, type: 1 });
 

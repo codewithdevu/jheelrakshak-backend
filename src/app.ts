@@ -27,8 +27,21 @@ app.use(
     methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: false,
+    maxAge: 600,
   })
 );
+// Origin / Referer verification before Redis rate limiter and JSON body parsing
+app.use((req, res, next) => {
+  const result = validateCsrfRequest(req, env.FRONTEND_URL);
+  if (!result.allowed) {
+    res.status(403).json({
+      success: false,
+      message: result.message || "Forbidden: cross-origin request blocked",
+    });
+    return;
+  }
+  next();
+});
 app.use(
   createSharedRateLimiter({
     scope: "global",
@@ -92,19 +105,6 @@ export function validateCsrfRequest(
 
   return { allowed: true };
 }
-
-// Origin / Referer verification for browser state-changing requests
-app.use((req, res, next) => {
-  const result = validateCsrfRequest(req, env.FRONTEND_URL);
-  if (!result.allowed) {
-    res.status(403).json({
-      success: false,
-      message: result.message || "Forbidden: cross-origin request blocked",
-    });
-    return;
-  }
-  next();
-});
 
 app.get("/api/health", (_req, res) => {
   res.status(200).json({

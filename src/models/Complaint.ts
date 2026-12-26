@@ -243,13 +243,16 @@ const complaintSchema = new Schema<IComplaint>(
 );
 
 complaintSchema.index({ location: "2dsphere" });
-complaintSchema.index({ citizenId: 1 });
-complaintSchema.index({ wardId: 1 });
-complaintSchema.index({ assignedOfficer: 1 });
+complaintSchema.index({ createdAt: -1 });
+complaintSchema.index({ citizenId: 1, createdAt: -1 });
+complaintSchema.index({ wardId: 1, createdAt: -1 });
+complaintSchema.index({ assignedOfficer: 1, createdAt: -1 });
 complaintSchema.index({ assignmentStatus: 1, createdAt: -1 });
-complaintSchema.index({ processingStatus: 1 });
+complaintSchema.index({ requiresManualAssignment: 1, createdAt: -1 });
+complaintSchema.index({ processingStatus: 1, enqueuedAt: 1 });
 complaintSchema.index({ isPotentialDuplicate: 1 });
 complaintSchema.index({ status: 1, createdAt: -1 });
+complaintSchema.index({ status: 1, resolvedAt: 1 });
 
 export const Complaint: Model<IComplaint> =
   mongoose.models.Complaint ||

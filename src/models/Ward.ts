@@ -59,6 +59,8 @@ const wardSchema = new Schema<IWard>(
 );
 
 wardSchema.index({ boundary: "2dsphere" });
+wardSchema.index({ assignedOfficer: 1 });
+wardSchema.index({ name: 1 });
 
 export const Ward: Model<IWard> =
   mongoose.models.Ward || mongoose.model<IWard>("Ward", wardSchema);
