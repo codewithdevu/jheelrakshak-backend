@@ -3,6 +3,7 @@ import {
   createOfficer,
   createWard,
   getAdminAnalytics,
+  listAdminComplaints,
   listOfficers,
   listWards,
   manualAssignComplaint,
@@ -16,6 +17,7 @@ const router = Router();
 router.use(authenticate, authorize("admin"));
 
 router.get("/analytics", getAdminAnalytics);
+router.get("/complaints", listAdminComplaints);
 router.get("/wards", listWards);
 router.post("/wards", createWard);
 router.patch("/wards/:id", updateWard);
