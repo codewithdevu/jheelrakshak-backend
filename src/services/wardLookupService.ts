@@ -1,6 +1,9 @@
 import { booleanPointInPolygon, point, polygon, multiPolygon } from "@turf/turf";
 import { DEMO_WARDS } from "../seeds/demoWards.js";
 import { Ward } from "../models/Ward.js";
+import { isWithinUdaipurJurisdiction } from "./jurisdiction.js";
+
+export { isWithinUdaipurJurisdiction };
 
 export interface WardCandidate {
   _id?: string;
@@ -22,6 +25,7 @@ export interface WardRoutingResult {
   isDemoZone: boolean;
   hasConfiguredWards: boolean;
   hasActiveWards: boolean;
+  isOutsideJurisdiction?: boolean;
 }
 
 export function isValidCoordinates(latitude: number, longitude: number): boolean {
@@ -127,6 +131,7 @@ export async function lookupWardRouting(
     throw new Error(`Invalid coordinates: lat=${latitude}, lng=${longitude}`);
   }
 
+  const isOutsideJurisdiction = !isWithinUdaipurJurisdiction(latitude, longitude);
   const dbWards = await Ward.find({}).lean();
   if (dbWards.length > 0) {
     const activeWards = dbWards.filter((w) => w.isActive !== false);
@@ -137,6 +142,7 @@ export async function lookupWardRouting(
         isDemoZone: false,
         hasConfiguredWards: true,
         hasActiveWards: false,
+        isOutsideJurisdiction,
       };
     }
 
@@ -157,6 +163,7 @@ export async function lookupWardRouting(
       isDemoZone: matched?.isDemo === true,
       hasConfiguredWards: true,
       hasActiveWards: true,
+      isOutsideJurisdiction: matched ? false : isOutsideJurisdiction,
     };
   }
 
@@ -169,6 +176,7 @@ export async function lookupWardRouting(
       isDemoZone: false,
       hasConfiguredWards: false,
       hasActiveWards: false,
+      isOutsideJurisdiction,
     };
   }
 
@@ -182,6 +190,7 @@ export async function lookupWardRouting(
     isDemoZone: true,
     hasConfiguredWards: false,
     hasActiveWards: false,
+    isOutsideJurisdiction: false,
   };
 }
 

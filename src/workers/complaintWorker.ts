@@ -16,7 +16,15 @@ import {
 import { detectPotentialDuplicate } from "../services/duplicateService.js";
 import { complaintEventBus } from "../services/eventEmitter.js";
 import { calculateComplaintPriority } from "../services/priorityService.js";
-import { lookupWardRouting } from "../services/wardLookupService.js";
+import {
+  isWithinUdaipurJurisdiction,
+  resolveManualReviewClassification,
+  type ManualReviewCode,
+} from "../services/jurisdiction.js";
+import {
+  lookupWardRouting,
+  type WardRoutingResult,
+} from "../services/wardLookupService.js";
 
 const STALE_PROCESSING_MS = 5 * 60 * 1000;
 
@@ -59,13 +67,37 @@ export async function processComplaintJob(
   const [longitude, latitude] = complaint.location.coordinates;
 
   // Step 4: Identify configured ward or illustrative demo zone using Turf.js
-  const routing = await lookupWardRouting(latitude, longitude);
+  let routing: WardRoutingResult = {
+    ward: null,
+    isDemoFallback: false,
+    isDemoZone: false,
+    hasConfiguredWards: false,
+    hasActiveWards: false,
+    isOutsideJurisdiction: !isWithinUdaipurJurisdiction(latitude, longitude),
+  };
+  let wardLookupFailed = false;
+  try {
+    routing = await lookupWardRouting(latitude, longitude);
+  } catch (lookupErr) {
+    wardLookupFailed = true;
+    console.error(
+      `[Worker:${PROCESS_NEW_COMPLAINT_QUEUE}] Ward lookup error for ${complaint.complaintId}:`,
+      lookupErr instanceof Error ? lookupErr.message : "Unknown lookup error"
+    );
+  }
+
   const ward = routing.ward;
+  const isOutsideJurisdiction =
+    routing.isOutsideJurisdiction ??
+    (!ward && !isWithinUdaipurJurisdiction(latitude, longitude));
   complaint.isDemoWardFallback = routing.isDemoFallback;
   complaint.isDemoZone = routing.isDemoZone;
+  complaint.isOutsideJurisdiction = isOutsideJurisdiction;
 
   let wardLookupMessage = "No matching ward polygon found";
-  if (routing.isDemoFallback && ward) {
+  if (wardLookupFailed) {
+    wardLookupMessage = "Ward geometry lookup failed during processing";
+  } else if (routing.isDemoFallback && ward) {
     wardLookupMessage = `Matched illustrative demonstration zone fallback: ${ward.name} (${ward.code}); not an official municipal ward`;
   } else if (ward && routing.isDemoZone) {
     wardLookupMessage = `Matched demonstration zone ${ward.name} (${ward.code})`;
@@ -74,11 +106,14 @@ export async function processComplaintJob(
   } else if (routing.hasConfiguredWards && !routing.hasActiveWards) {
     wardLookupMessage =
       "All configured database wards are currently inactive; skipped demo fallback";
+  } else if (isOutsideJurisdiction) {
+    wardLookupMessage =
+      "Coordinates lie outside Udaipur municipal jurisdiction";
   }
 
   complaint.processingHistory.push({
     step: "ward_lookup",
-    status: "success",
+    status: wardLookupFailed ? "failed" : "success",
     message: wardLookupMessage,
     timestamp: new Date(),
   });
@@ -116,15 +151,47 @@ export async function processComplaintJob(
   // Step 7: Find and validate assigned officer (never assign from in-memory DEMO_WARDS fallback)
   let validOfficerId: mongoose.Types.ObjectId | null = null;
   let manualReason: string | undefined;
+  let manualReviewCode: ManualReviewCode = "awaiting_manual_review";
 
-  if (!ward && routing.hasConfiguredWards && !routing.hasActiveWards) {
+  if (wardLookupFailed) {
+    const classified = resolveManualReviewClassification({
+      lookupFailed: true,
+      hasConfiguredWards: routing.hasConfiguredWards,
+      hasActiveWards: routing.hasActiveWards,
+      matchedWard: false,
+      isDemoFallback: false,
+      isOutsideJurisdiction,
+      hasValidOfficer: false,
+    });
+    manualReviewCode = classified.code;
+    manualReason = classified.reason;
+  } else if (!ward && routing.hasConfiguredWards && !routing.hasActiveWards) {
+    manualReviewCode = "all_wards_inactive";
     manualReason =
       "All configured database wards are currently inactive; awaiting administrative review";
+  } else if (!ward && isOutsideJurisdiction) {
+    const classified = resolveManualReviewClassification({
+      hasConfiguredWards: routing.hasConfiguredWards,
+      hasActiveWards: routing.hasActiveWards,
+      matchedWard: false,
+      isDemoFallback: false,
+      isOutsideJurisdiction: true,
+      hasValidOfficer: false,
+    });
+    manualReviewCode = classified.code;
+    manualReason = classified.reason;
+  } else if (!ward && !routing.hasConfiguredWards) {
+    manualReviewCode = "no_wards_configured";
+    manualReason =
+      "No official municipal wards are configured in the database; awaiting administrative review";
   } else if (!ward) {
+    manualReviewCode = "outside_jurisdiction";
     manualReason = "Coordinates fall outside all configured ward polygons";
   } else if (routing.isDemoFallback) {
+    manualReviewCode = "demo_fallback";
     manualReason = `Matched illustrative demonstration zone fallback (${ward.name}); no official municipal ward or assigned officer configured`;
   } else if (!ward.assignedOfficer) {
+    manualReviewCode = "no_assigned_officer";
     manualReason = `${routing.isDemoZone ? "Demonstration zone" : "Ward"} ${ward.name} has no assigned officer`;
   } else {
     const officer = await User.findById(ward.assignedOfficer).select(
@@ -138,6 +205,7 @@ export async function processComplaintJob(
         ward._id &&
         officer.assignedWard.toString() !== ward._id)
     ) {
+      manualReviewCode = "no_assigned_officer";
       manualReason =
         officer?.isActive === false
           ? `Assigned officer for ${routing.isDemoZone ? "demonstration zone" : "ward"} ${ward.name} is deactivated`
@@ -156,6 +224,7 @@ export async function processComplaintJob(
     complaint.assignmentStatus = "assigned";
     complaint.assignedAt = new Date();
     complaint.requiresManualAssignment = false;
+    complaint.manualReviewCode = null;
     complaint.processingStatus = "completed";
     complaint.processingHistory.push({
       step: "officer_assignment",
@@ -198,6 +267,7 @@ export async function processComplaintJob(
   complaint.assignmentStatus = "manual_review";
   complaint.requiresManualAssignment = true;
   complaint.manualReviewReason = manualReason;
+  complaint.manualReviewCode = manualReviewCode;
   complaint.processingStatus = "completed";
   complaint.processingHistory.push({
     step: "officer_assignment",

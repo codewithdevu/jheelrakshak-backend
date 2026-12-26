@@ -40,6 +40,16 @@ export interface IComplaint extends Document {
   assignmentStatus: AssignmentStatus;
   assignedAt?: Date | null;
   manualReviewReason?: string;
+  manualReviewCode?:
+    | "no_wards_configured"
+    | "all_wards_inactive"
+    | "outside_jurisdiction"
+    | "ward_lookup_error"
+    | "demo_fallback"
+    | "no_assigned_officer"
+    | "awaiting_manual_review"
+    | null;
+  isOutsideJurisdiction?: boolean;
   requiresManualAssignment: boolean;
   isDemoWardFallback: boolean;
   isDemoZone: boolean;
@@ -133,6 +143,24 @@ const complaintSchema = new Schema<IComplaint>(
     manualReviewReason: {
       type: String,
       trim: true,
+    },
+    manualReviewCode: {
+      type: String,
+      enum: [
+        "no_wards_configured",
+        "all_wards_inactive",
+        "outside_jurisdiction",
+        "ward_lookup_error",
+        "demo_fallback",
+        "no_assigned_officer",
+        "awaiting_manual_review",
+        null,
+      ],
+      default: null,
+    },
+    isOutsideJurisdiction: {
+      type: Boolean,
+      default: false,
     },
     requiresManualAssignment: {
       type: Boolean,
