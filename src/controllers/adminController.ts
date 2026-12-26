@@ -459,6 +459,16 @@ export async function createWard(
   try {
     const parsed = wardSchema.parse(req.body);
 
+    if (
+      env.NODE_ENV === "production" &&
+      (parsed.code.startsWith("DEMO-") || parsed.code.startsWith("TEST-"))
+    ) {
+      throw new AppError(
+        "Demo or test ward codes cannot be created in production",
+        400
+      );
+    }
+
     if (!isValidWardGeometry(parsed.boundary)) {
       throw new AppError("Invalid GeoJSON Polygon/MultiPolygon geometry", 400);
     }
